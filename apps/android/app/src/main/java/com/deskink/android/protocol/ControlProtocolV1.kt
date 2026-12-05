@@ -1,5 +1,9 @@
 package com.deskink.android.protocol
 
+import com.deskink.android.input.AspectAlignment
+import com.deskink.android.input.AspectRatioMode
+import com.deskink.android.input.DisplayMappingState
+import com.deskink.android.input.MonitorRegion
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -31,6 +35,7 @@ object ControlProtocolV1 {
     const val INPUT_BIND_TYPE = 0x03
     const val PING_TYPE = 0x04
     const val PONG_TYPE = 0x05
+    const val GOODBYE_TYPE = 0x06
     const val SET_CLOCK_SYNC_TYPE = 0x07
     const val SET_MOUSE_MODE_TYPE = 0x20
     const val SET_MONITOR_TYPE = 0x21
@@ -39,10 +44,14 @@ object ControlProtocolV1 {
     const val SET_OVERLAY_MODE_TYPE = 0x24
     const val SET_OUTPUT_MODE_TYPE = 0x25
     const val EXECUTE_SHORTCUT_TYPE = 0x26
+    const val SET_SURFACE_METRICS_TYPE = 0x27
+    const val SET_MAPPING_CONFIG_TYPE = 0x28
+    const val DISPLAY_MAPPING_STATE_TYPE = 0x29
     const val LAN_PAIR_CHALLENGE_TYPE = 0x30
     const val LAN_PAIR_CONFIRM_TYPE = 0x31
     const val LAN_PAIR_ACK_TYPE = 0x32
     const val BIND_TOKEN_BYTES = 16
+    const val MAXIMUM_SURFACE_DIMENSION = 32_768
 
     private const val MAGIC = 0x494B5344
     private const val MAJOR = 1
@@ -142,6 +151,84 @@ object ControlProtocolV1 {
         if (sessionId == 0L) throw ProtocolException("EXECUTE_SHORTCUT session is zero")
         if (command !in 0..7) throw ProtocolException("Unknown shortcut command")
         return encode(EXECUTE_SHORTCUT_TYPE, sessionId, 1) { put(command.toByte()) }
+    }
+
+    fun encodeGoodbye(sessionId: Long): ByteArray {
+        if (sessionId == 0L) throw ProtocolException("GOODBYE session is zero")
+        return encode(GOODBYE_TYPE, sessionId, 0) {}
+    }
+
+    fun encodeSetSurfaceMetrics(sessionId: Long, widthPx: Int, heightPx: Int): ByteArray {
+        if (sessionId == 0L) throw ProtocolException("SET_SURFACE_METRICS session is zero")
+        if (widthPx !in 1..MAXIMUM_SURFACE_DIMENSION || heightPx !in 1..MAXIMUM_SURFACE_DIMENSION) {
+            throw ProtocolException("Invalid tablet surface dimensions")
+        }
+        return encode(SET_SURFACE_METRICS_TYPE, sessionId, 8) {
+            putInt(widthPx)
+            putInt(heightPx)
+        }
+    }
+
+    fun encodeSetMappingConfig(
+        sessionId: Long,
+        aspectMode: Int,
+        alignment: Int,
+        region: MonitorRegion,
+    ): ByteArray {
+        if (sessionId == 0L) throw ProtocolException("SET_MAPPING_CONFIG session is zero")
+        if (aspectMode !in AspectRatioMode.STRETCH..AspectRatioMode.FIT_MONITOR) {
+            throw ProtocolException("Unknown aspect ratio mode")
+        }
+        if (alignment !in AspectAlignment.CENTER..AspectAlignment.END) {
+            throw ProtocolException("Unknown aspect alignment")
+        }
+        if (!region.isValid()) throw ProtocolException("Invalid monitor region")
+        return encode(SET_MAPPING_CONFIG_TYPE, sessionId, 10) {
+            put(aspectMode.toByte())
+            put(alignment.toByte())
+            putShort(region.leftBps.toShort())
+            putShort(region.topBps.toShort())
+            putShort(region.widthBps.toShort())
+            putShort(region.heightBps.toShort())
+        }
+    }
+
+    fun decodeDisplayMappingState(frame: ByteArray): DisplayMappingState {
+        val payload = validate(frame, DISPLAY_MAPPING_STATE_TYPE, 20)
+        val sessionId = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(12)
+        if (sessionId == 0L) throw ProtocolException("DISPLAY_MAPPING_STATE session is zero")
+        val values = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val monitorIndex = values.get().toInt() and 0xff
+        val aspectMode = values.get().toInt() and 0xff
+        val alignment = values.get().toInt() and 0xff
+        val reserved = values.get().toInt() and 0xff
+        if (aspectMode !in AspectRatioMode.STRETCH..AspectRatioMode.FIT_MONITOR) {
+            throw ProtocolException("Unknown aspect ratio mode: $aspectMode")
+        }
+        if (alignment !in AspectAlignment.CENTER..AspectAlignment.END) {
+            throw ProtocolException("Unknown aspect alignment: $alignment")
+        }
+        if (reserved != 0) throw ProtocolException("Reserved byte in DISPLAY_MAPPING_STATE is non-zero")
+        val width = values.int
+        val height = values.int
+        if (width !in 1..MAXIMUM_SURFACE_DIMENSION || height !in 1..MAXIMUM_SURFACE_DIMENSION) {
+            throw ProtocolException("Invalid active monitor dimensions")
+        }
+        val region = MonitorRegion(
+            leftBps = values.short.toInt() and 0xffff,
+            topBps = values.short.toInt() and 0xffff,
+            widthBps = values.short.toInt() and 0xffff,
+            heightBps = values.short.toInt() and 0xffff,
+        )
+        if (!region.isValid()) throw ProtocolException("Invalid monitor region in DISPLAY_MAPPING_STATE")
+        return DisplayMappingState(sessionId, monitorIndex, aspectMode, alignment, width, height, region)
+    }
+
+    fun peekType(frame: ByteArray): Int {
+        if (frame.size < ProtocolV1Codec.HEADER_BYTES) throw ProtocolException("Control frame is truncated")
+        val buffer = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        if (buffer.int != MAGIC) throw ProtocolException("Bad protocol magic")
+        return frame[6].toInt() and 0xff
     }
 
     fun decodeLanPairChallenge(frame: ByteArray): ByteArray {

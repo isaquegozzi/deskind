@@ -8,6 +8,8 @@ namespace DeskInk.WindowsHost;
 public sealed class MouseInputController
 {
     private DesktopCoordinateMapper _mapper;
+    private CoordinateMappingSettings _mappingSettings;
+    private SurfaceSize? _tabletSurface;
     private long _moves;
     private long _leftDown;
     private long _leftUp;
@@ -15,15 +17,23 @@ public sealed class MouseInputController
     private long _rightUp;
     private long _wheel;
 
-    private MouseInputController(DesktopCoordinateMapper mapper, string monitorDescription)
+    private MouseInputController(
+        DesktopCoordinateMapper mapper,
+        string monitorDescription,
+        CoordinateMappingSettings mappingSettings,
+        SurfaceSize? tabletSurface)
     {
         _mapper = mapper;
         MonitorDescription = monitorDescription;
+        _mappingSettings = mappingSettings;
+        _tabletSurface = tabletSurface;
     }
 
     public string MonitorDescription { get; private set; }
     public int MonitorIndex { get; private set; }
     public int MonitorCount => Screen.AllScreens.Length;
+    public DesktopRectangle ActiveMonitorRegion => Volatile.Read(ref _mapper).ActiveMonitorRegion;
+    public DesktopRectangle EffectiveDestination => Volatile.Read(ref _mapper).EffectiveDestination;
 
     public string MetricsText =>
         $"move={Interlocked.Read(ref _moves)} " +
@@ -31,9 +41,59 @@ public sealed class MouseInputController
         $"right={Interlocked.Read(ref _rightDown)}/{Interlocked.Read(ref _rightUp)} " +
         $"wheel={Interlocked.Read(ref _wheel)}";
 
-    public static MouseInputController Create(int monitorIndex)
+    public static MouseInputController Create(
+        int monitorIndex,
+        CoordinateMappingSettings? mappingSettings = null,
+        SurfaceSize? tabletSurface = null)
+    {
+        var settings = mappingSettings ?? CoordinateMappingSettings.Default;
+        var (mapper, description) = CreateMonitorMapping(monitorIndex, settings, tabletSurface);
+        return new MouseInputController(mapper, description, settings, tabletSurface)
+        {
+            MonitorIndex = monitorIndex,
+        };
+    }
+
+    public void SetMonitor(int monitorIndex)
+    {
+        var (mapper, description) = CreateMonitorMapping(monitorIndex, _mappingSettings, _tabletSurface);
+        Volatile.Write(ref _mapper, mapper);
+        MonitorDescription = description;
+        MonitorIndex = monitorIndex;
+    }
+
+    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface)
     {
         var screens = Screen.AllScreens;
+        var targetIndex = screens.Length > 0 ? Math.Clamp(MonitorIndex, 0, screens.Length - 1) : 0;
+        var (mapper, description) = CreateMonitorMapping(targetIndex, settings, tabletSurface);
+        _mappingSettings = settings;
+        _tabletSurface = tabletSurface;
+        Volatile.Write(ref _mapper, mapper);
+        MonitorDescription = description;
+        MonitorIndex = targetIndex;
+    }
+
+    public static DesktopRectangle GetMonitorBounds(int monitorIndex)
+    {
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0) return new DesktopRectangle(0, 0, 1920, 1080);
+        var screen = screens[Math.Clamp(monitorIndex, 0, screens.Length - 1)];
+        return new DesktopRectangle(
+            screen.Bounds.Left,
+            screen.Bounds.Top,
+            screen.Bounds.Width,
+            screen.Bounds.Height);
+    }
+
+    private static (DesktopCoordinateMapper Mapper, string Description) CreateMonitorMapping(
+        int monitorIndex,
+        CoordinateMappingSettings settings,
+        SurfaceSize? tabletSurface)
+    {
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0)
+            throw new InvalidOperationException("Nenhum monitor foi detectado no Windows.");
         if (monitorIndex < 0 || monitorIndex >= screens.Length)
         {
             throw new ArgumentOutOfRangeException(
@@ -55,18 +115,7 @@ public sealed class MouseInputController
         var description = $"{monitorIndex}: {screen.DeviceName} " +
             $"[{screen.Bounds.Left},{screen.Bounds.Top} {screen.Bounds.Width}x{screen.Bounds.Height}] " +
             $"primary={screen.Primary}";
-        return new MouseInputController(new DesktopCoordinateMapper(target, virtualDesktop), description)
-        {
-            MonitorIndex = monitorIndex,
-        };
-    }
-
-    public void SetMonitor(int monitorIndex)
-    {
-        var replacement = Create(monitorIndex);
-        Volatile.Write(ref _mapper, replacement._mapper);
-        MonitorDescription = replacement.MonitorDescription;
-        MonitorIndex = monitorIndex;
+        return (new DesktopCoordinateMapper(target, virtualDesktop, settings, tabletSurface), description);
     }
 
     public static IReadOnlyList<string> DescribeMonitors() => Screen.AllScreens

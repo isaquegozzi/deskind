@@ -16,34 +16,48 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import com.deskink.android.input.AspectAlignment
+import com.deskink.android.input.AspectRatioMode
 import com.deskink.android.input.AxisCapability
+import com.deskink.android.input.DisplayMappingState
+import com.deskink.android.input.MonitorRegion
 import com.deskink.android.input.StylusInputEngine
 import com.deskink.android.input.StylusPacketPublisher
+import com.deskink.android.input.StylusSurfaceMapping
 import com.deskink.android.input.StylusTelemetrySnapshot
 import com.deskink.android.protocol.ControlProtocolV1
 import com.deskink.android.transport.AdbUsbTransport
-import com.deskink.android.transport.InputTransport
 import com.deskink.android.transport.DiscoveredDeskInkHost
+import com.deskink.android.transport.InputTransport
 import com.deskink.android.transport.LanDiscoveryClient
 import com.deskink.android.transport.LanTransport
+import com.deskink.android.transport.ReconnectPolicy
+import com.deskink.android.transport.TransportEventListener
 import com.deskink.android.transport.TransportState
 import com.deskink.android.ui.StylusCaptureView
 import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
+    private enum class ActiveTransportTarget { NONE, USB, LAN }
+
     private val inputEngine = StylusInputEngine()
     private val usbTransport = AdbUsbTransport()
     @Volatile private var transport: InputTransport = usbTransport
     private val packetPublisher = StylusPacketPublisher { transport }
     private val connectionExecutor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
+    private val reconnectPolicy = ReconnectPolicy()
+
+    private lateinit var captureView: StylusCaptureView
     private lateinit var telemetryText: TextView
     private lateinit var capabilityText: TextView
     private lateinit var transportText: TextView
     private lateinit var connectButton: Button
     private lateinit var lanButton: Button
+    private lateinit var disconnectButton: Button
     private lateinit var discoveryButton: Button
     private lateinit var lanHostInput: EditText
     private lateinit var lanCodeInput: EditText
@@ -52,23 +66,77 @@ class MainActivity : Activity() {
     private lateinit var outputModeButton: Button
     private lateinit var overlayToolButton: Button
     private lateinit var overlayInteractionButton: Button
+    private lateinit var aspectModeButton: Button
+    private lateinit var aspectAlignmentButton: Button
+    private lateinit var monitorRegionButton: Button
+    private lateinit var autoReconnectButton: Button
     private lateinit var twoFingerGestureButton: Button
     private lateinit var inputDispatchButton: Button
     private lateinit var connectionPanel: LinearLayout
     private lateinit var shortcutPanel: LinearLayout
-    private lateinit var settingsPanel: LinearLayout
+    private lateinit var settingsPanel: ScrollView
     private lateinit var diagnosticsPanel: LinearLayout
     private lateinit var performanceText: TextView
     private val mainModeButtons = mutableMapOf<Int, Button>()
+
     private var penScrollEnabled = false
     private var monitorCount = 0
     private var selectedMonitorIndex = 0
     private var outputMode = 0
     private var overlayTool = 0
     private var overlayInteractive = false
+    private var aspectMode = AspectRatioMode.STRETCH
+    private var aspectAlignment = AspectAlignment.CENTER
+    private var monitorRegion = MonitorRegion.FULL
+    private var displayMapping: DisplayMappingState? = null
+    private var autoReconnectEnabled = true
     private var twoFingerGesture = 1
     private var unbufferedDispatchEnabled = true
     private var selectedDiscoveryFingerprint: String? = null
+    @Volatile private var surfaceWidthPx = 0
+    @Volatile private var surfaceHeightPx = 0
+
+    private var activeTarget = ActiveTransportTarget.NONE
+    private var lastLanHost = ""
+    private var lastLanCode = ""
+    private var manualDisconnectRequested = false
+    private var isActivityResumed = false
+    private var reconnectStatusHint: String? = null
+
+    private val reconnectRunnable = Runnable {
+        if (!isActivityResumed || manualDisconnectRequested || !autoReconnectEnabled) return@Runnable
+        reconnectStatusHint = null
+        when (activeTarget) {
+            ActiveTransportTarget.USB -> connectUsb(isAutomaticRetry = true)
+            ActiveTransportTarget.LAN -> connectLan(isAutomaticRetry = true)
+            ActiveTransportTarget.NONE -> Unit
+        }
+    }
+
+    private val transportEventListener = object : TransportEventListener {
+        override fun onDisplayMappingState(state: DisplayMappingState) {
+            handler.post {
+                displayMapping = state
+                selectedMonitorIndex = state.monitorIndex
+                aspectMode = state.aspectMode
+                aspectAlignment = state.alignment
+                monitorRegion = state.region
+                packetPublisher.updateDisplayMapping(state)
+                if (::captureView.isInitialized) captureView.updateDisplayMapping(state)
+                renderMonitor()
+                renderAspectControls()
+                renderTransport()
+            }
+        }
+
+        override fun onConnectionLost(reason: String) {
+            packetPublisher.resetForNewSession()
+            handler.post {
+                renderTransport()
+                scheduleAutoReconnectIfEligible(reason)
+            }
+        }
+    }
 
     private val refreshTelemetry = object : Runnable {
         override fun run() {
@@ -79,29 +147,41 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        penScrollEnabled = getPreferences(MODE_PRIVATE).getBoolean(PEN_SCROLL_PREFERENCE, false)
-        outputMode = getPreferences(MODE_PRIVATE).getInt(OUTPUT_MODE_PREFERENCE, 0).coerceIn(0, 2)
-        overlayTool = getPreferences(MODE_PRIVATE).getInt(OVERLAY_TOOL_PREFERENCE, 0).coerceIn(0, 2)
-        twoFingerGesture = getPreferences(MODE_PRIVATE)
-            .getInt(TWO_FINGER_GESTURE_PREFERENCE, 1)
-            .coerceIn(0, 2)
-        unbufferedDispatchEnabled = getPreferences(MODE_PRIVATE)
-            .getBoolean(UNBUFFERED_DISPATCH_PREFERENCE, true)
+        val prefs = getPreferences(MODE_PRIVATE)
+        penScrollEnabled = prefs.getBoolean(PEN_SCROLL_PREFERENCE, false)
+        outputMode = prefs.getInt(OUTPUT_MODE_PREFERENCE, 0).coerceIn(0, 2)
+        overlayTool = prefs.getInt(OVERLAY_TOOL_PREFERENCE, 0).coerceIn(0, 2)
+        autoReconnectEnabled = prefs.getBoolean(AUTO_RECONNECT_PREFERENCE, true)
+        twoFingerGesture = prefs.getInt(TWO_FINGER_GESTURE_PREFERENCE, 1).coerceIn(0, 2)
+        unbufferedDispatchEnabled = prefs.getBoolean(UNBUFFERED_DISPATCH_PREFERENCE, true)
+        usbTransport.eventListener = transportEventListener
         setContentView(buildContent())
     }
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         handler.post(refreshTelemetry)
+        if (autoReconnectEnabled &&
+            !manualDisconnectRequested &&
+            activeTarget != ActiveTransportTarget.NONE &&
+            transport.state == TransportState.ERROR
+        ) {
+            scheduleAutoReconnectIfEligible(transport.lastError)
+        }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         handler.removeCallbacks(refreshTelemetry)
+        cancelPendingReconnect()
         super.onPause()
     }
 
     override fun onDestroy() {
+        cancelPendingReconnect()
         packetPublisher.close()
+        transport.eventListener = null
         transport.disconnect()
         connectionExecutor.shutdownNow()
         super.onDestroy()
@@ -118,6 +198,7 @@ class MainActivity : Activity() {
             (460 * density).toInt(),
             resources.displayMetrics.widthPixels - (outerPadding * 2),
         )
+        val maxPanelHeight = (resources.displayMetrics.heightPixels * 0.72f).toInt()
 
         val root = FrameLayout(this).apply {
             setPadding(outerPadding, outerPadding, outerPadding, outerPadding)
@@ -134,17 +215,23 @@ class MainActivity : Activity() {
             }
         }
 
+        captureView = StylusCaptureView(
+            context = this,
+            inputEngine = inputEngine,
+            eventObserver = { event, width, height ->
+                packetPublisher.updateCapabilities(inputEngine.currentCapabilities())
+                packetPublisher.publish(event, width, height)
+            },
+            twoFingerTapObserver = { performTwoFingerGesture() },
+            unbufferedDispatchEnabled = { unbufferedDispatchEnabled },
+            onSurfaceSizeChanged = { width, height ->
+                surfaceWidthPx = width
+                surfaceHeightPx = height
+                sendControlIfConnected { sendSurfaceMetrics() }
+            },
+        )
         root.addView(
-            StylusCaptureView(
-                context = this,
-                inputEngine = inputEngine,
-                eventObserver = { event, width, height ->
-                    packetPublisher.updateCapabilities(inputEngine.currentCapabilities())
-                    packetPublisher.publish(event, width, height)
-                },
-                twoFingerTapObserver = { performTwoFingerGesture() },
-                unbufferedDispatchEnabled = { unbufferedDispatchEnabled },
-            ),
+            captureView,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -235,7 +322,7 @@ class MainActivity : Activity() {
                     text = "USB oferece a menor latência"
                     setTextColor(getColor(R.color.deskink_muted))
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                connectButton = compactButton("Conectar USB") { connectUsb() }
+                connectButton = compactButton("Conectar USB") { connectUsb(isAutomaticRetry = false) }
                 addView(connectButton)
             }
             addView(usbRow)
@@ -255,12 +342,18 @@ class MainActivity : Activity() {
                 }
                 addView(lanHostInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f))
                 addView(lanCodeInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                lanButton = compactButton("Conectar LAN") { connectLan() }
+                lanButton = compactButton("Conectar LAN") { connectLan(isAutomaticRetry = false) }
                 addView(lanButton)
             }
             addView(lanRow)
-            discoveryButton = compactButton("Buscar PCs na rede") { discoverLanHosts() }
-            addView(discoveryButton)
+            val footerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                discoveryButton = compactButton("Buscar PCs na rede") { discoverLanHosts() }
+                disconnectButton = compactButton("Desconectar") { disconnectManually() }
+                addView(discoveryButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(disconnectButton)
+            }
+            addView(footerRow)
         }
 
         shortcutPanel = sectionPanel().apply {
@@ -280,9 +373,16 @@ class MainActivity : Activity() {
             )))
         }
 
-        settingsPanel = sectionPanel().apply {
-            visibility = View.GONE
+        val settingsContent = sectionPanel().apply {
             addView(panelTitle("Ajustes avançados"))
+            aspectModeButton = Button(context).apply { setOnClickListener { selectNextAspectMode() } }
+            addView(aspectModeButton)
+            aspectAlignmentButton = Button(context).apply { setOnClickListener { selectNextAspectAlignment() } }
+            addView(aspectAlignmentButton)
+            monitorRegionButton = Button(context).apply { setOnClickListener { selectNextMonitorRegion() } }
+            addView(monitorRegionButton)
+            autoReconnectButton = Button(context).apply { setOnClickListener { toggleAutoReconnect() } }
+            addView(autoReconnectButton)
             penModeButton = Button(context).apply { setOnClickListener { togglePenMode() } }
             addView(penModeButton)
             outputModeButton = Button(context).apply { setOnClickListener { selectNextOutputMode() } }
@@ -296,6 +396,11 @@ class MainActivity : Activity() {
             inputDispatchButton = Button(context).apply { setOnClickListener { toggleInputDispatch() } }
             addView(inputDispatchButton)
             addView(compactButton("Abrir diagnóstico") { toggleExclusivePanel(diagnosticsPanel) })
+        }
+        settingsPanel = ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(getColor(R.color.deskink_surface))
+            addView(settingsContent)
         }
 
         diagnosticsPanel = sectionPanel().apply {
@@ -314,19 +419,26 @@ class MainActivity : Activity() {
             })
         }
 
-        listOf(connectionPanel, shortcutPanel, settingsPanel, diagnosticsPanel).forEach { panel ->
+        listOf(connectionPanel, shortcutPanel, diagnosticsPanel).forEach { panel ->
             root.addView(panel, FrameLayout.LayoutParams(
                 panelWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END,
             ).apply { topMargin = panelTop })
         }
+        root.addView(settingsPanel, FrameLayout.LayoutParams(
+            panelWidth,
+            maxPanelHeight,
+            Gravity.TOP or Gravity.END,
+        ).apply { topMargin = panelTop })
 
         renderPenMode()
         renderMonitor()
         renderOutputMode()
         renderOverlayTool()
         renderOverlayInteraction()
+        renderAspectControls()
+        renderAutoReconnect()
         renderTwoFingerGesture()
         renderInputDispatch()
         renderMainMode()
@@ -423,13 +535,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun connectUsb() {
+    private fun connectUsb(isAutomaticRetry: Boolean) {
         if (transport.state == TransportState.CONNECTING) return
+        cancelPendingReconnect()
+        if (!isAutomaticRetry) {
+            manualDisconnectRequested = false
+            reconnectPolicy.reset()
+        }
+        activeTarget = ActiveTransportTarget.USB
         connectButton.isEnabled = false
-        transportText.text = "USB: CONNECTING"
+        lanButton.isEnabled = false
+        transportText.text = if (isAutomaticRetry) "USB • reconectando..." else "USB • conectando..."
         connectionExecutor.execute {
-            runCatching {
+            val result = runCatching {
+                packetPublisher.resetForNewSession()
+                transport.eventListener = null
                 transport.disconnect()
+                usbTransport.eventListener = transportEventListener
                 transport = usbTransport
                 transport.connect()
                 monitorCount = transport.monitorCount
@@ -444,41 +566,65 @@ class MainActivity : Activity() {
                 sendOutputMode()
                 sendOverlayTool()
                 sendOverlayMode()
+                sendSurfaceMetrics()
             }
             handler.post {
+                if (result.isSuccess && transport.state == TransportState.CONNECTED) {
+                    reconnectPolicy.reset()
+                    reconnectStatusHint = null
+                    connectionPanel.visibility = View.GONE
+                } else if (isAutomaticRetry) {
+                    scheduleAutoReconnectIfEligible(transport.lastError)
+                }
                 renderTransport()
-                if (transport.state == TransportState.CONNECTED) connectionPanel.visibility = View.GONE
             }
         }
     }
 
-    private fun connectLan() {
+    private fun connectLan(isAutomaticRetry: Boolean) {
         if (transport.state == TransportState.CONNECTING) return
-        val host = lanHostInput.text.toString().trim()
-        val code = lanCodeInput.text.toString().trim()
+        cancelPendingReconnect()
+        val host = if (isAutomaticRetry && lastLanHost.isNotBlank()) {
+            lastLanHost
+        } else {
+            lanHostInput.text.toString().trim()
+        }
+        val code = if (isAutomaticRetry) lastLanCode else lanCodeInput.text.toString().trim()
         val preferences = getPreferences(MODE_PRIVATE)
         val savedFingerprint = preferences.getString(LAN_FINGERPRINT_PREFERENCE, null)
         val savedHost = preferences.getString(LAN_HOST_PREFERENCE, null)
         val trustedFingerprint = savedFingerprint?.takeIf {
             code.isEmpty() && (selectedDiscoveryFingerprint == it || host == savedHost)
         }
+        if (!isAutomaticRetry) {
+            manualDisconnectRequested = false
+            reconnectPolicy.reset()
+            lastLanHost = host
+            lastLanCode = code
+        }
+        activeTarget = ActiveTransportTarget.LAN
         connectButton.isEnabled = false
         lanButton.isEnabled = false
-        transportText.text = "LAN: CONNECTING"
+        transportText.text = if (isAutomaticRetry) "LAN • reconectando..." else "LAN • conectando..."
         connectionExecutor.execute {
-            runCatching {
+            val result = runCatching {
+                packetPublisher.resetForNewSession()
+                transport.eventListener = null
                 transport.disconnect()
                 val lanTransport = LanTransport(
                     host = host,
                     comparisonCode = code.takeIf { it.isNotEmpty() },
                     trustedFingerprint = trustedFingerprint,
                 )
+                lanTransport.eventListener = transportEventListener
                 transport = lanTransport
                 lanTransport.connect()
                 preferences.edit()
                     .putString(LAN_HOST_PREFERENCE, host)
                     .putString(LAN_FINGERPRINT_PREFERENCE, lanTransport.certificateFingerprintHex)
                     .apply()
+                lastLanHost = host
+                lastLanCode = ""
                 monitorCount = transport.monitorCount
                 selectedMonitorIndex = getPreferences(MODE_PRIVATE)
                     .getInt(MONITOR_PREFERENCE, transport.selectedMonitorIndex)
@@ -488,25 +634,70 @@ class MainActivity : Activity() {
                 sendOutputMode()
                 sendOverlayTool()
                 sendOverlayMode()
+                sendSurfaceMetrics()
             }
             handler.post {
+                if (result.isSuccess && transport.state == TransportState.CONNECTED) {
+                    reconnectPolicy.reset()
+                    reconnectStatusHint = null
+                    lanCodeInput.text.clear()
+                    connectionPanel.visibility = View.GONE
+                } else if (isAutomaticRetry) {
+                    scheduleAutoReconnectIfEligible(transport.lastError)
+                }
                 renderTransport()
-                if (transport.state == TransportState.CONNECTED) connectionPanel.visibility = View.GONE
             }
         }
+    }
+
+    private fun disconnectManually() {
+        manualDisconnectRequested = true
+        activeTarget = ActiveTransportTarget.NONE
+        cancelPendingReconnect()
+        reconnectPolicy.reset()
+        packetPublisher.resetForNewSession()
+        displayMapping = null
+        packetPublisher.updateDisplayMapping(null)
+        if (::captureView.isInitialized) captureView.updateDisplayMapping(null)
+        connectionExecutor.execute {
+            transport.eventListener = null
+            transport.disconnect()
+            handler.post {
+                renderAspectControls()
+                renderTransport()
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnectIfEligible(reason: String?) {
+        if (!autoReconnectEnabled || manualDisconnectRequested || !isActivityResumed) return
+        if (activeTarget == ActiveTransportTarget.NONE) return
+        if (ReconnectPolicy.isPermanentPairingError(reason)) return
+
+        cancelPendingReconnect()
+        val delayMs = reconnectPolicy.nextDelayMs()
+        val seconds = delayMs / 1000L
+        reconnectStatusHint = "reconectando em ${seconds}s (tentativa ${reconnectPolicy.attemptCount})"
+        handler.postDelayed(reconnectRunnable, delayMs)
+        renderTransport()
+    }
+
+    private fun cancelPendingReconnect() {
+        handler.removeCallbacks(reconnectRunnable)
+        reconnectStatusHint = null
     }
 
     private fun discoverLanHosts() {
         if (transport.state == TransportState.CONNECTING) return
         discoveryButton.isEnabled = false
-        transportText.text = "LAN: BUSCANDO PCs..."
+        transportText.text = "LAN • buscando PCs..."
         connectionExecutor.execute {
             val result = runCatching { LanDiscoveryClient().discover() }
             handler.post {
                 discoveryButton.isEnabled = true
                 result.onSuccess { hosts -> showDiscoveredHosts(hosts) }
                     .onFailure { failure ->
-                        transportText.text = "Discovery error=${failure.message ?: failure.javaClass.simpleName}"
+                        transportText.text = "Busca LAN: ${failure.message ?: failure.javaClass.simpleName}"
                     }
             }
         }
@@ -536,11 +727,100 @@ class MainActivity : Activity() {
             "Confira e digite ${host.comparisonCode}"
         }
         transportText.text = if (trusted) {
-            "PC confiável: ${host.hostName} (${host.address})\nToque em Connect LAN"
+            "PC confiável: ${host.hostName} (${host.address}) • toque em Conectar LAN"
         } else {
-            "Encontrado: ${host.hostName} (${host.address})\nConfira o código no PC"
+            "Encontrado: ${host.hostName} (${host.address}) • confira o código no PC"
         }
         getPreferences(MODE_PRIVATE).edit().putString(LAN_HOST_PREFERENCE, host.address).apply()
+    }
+
+    private fun sendSurfaceMetrics() {
+        val width = surfaceWidthPx.takeIf { it > 0 } ?: if (::captureView.isInitialized) captureView.width else 0
+        val height = surfaceHeightPx.takeIf { it > 0 } ?: if (::captureView.isInitialized) captureView.height else 0
+        if (width <= 0 || height <= 0 || transport.sessionId == 0L) return
+        transport.sendControl(ControlProtocolV1.encodeSetSurfaceMetrics(transport.sessionId, width, height))
+    }
+
+    private fun selectNextAspectMode() {
+        aspectMode = (aspectMode + 1) % 3
+        renderAspectControls()
+        sendControlIfConnected { sendMappingConfig() }
+    }
+
+    private fun selectNextAspectAlignment() {
+        if (aspectMode == AspectRatioMode.STRETCH) return
+        aspectAlignment = (aspectAlignment + 1) % 3
+        renderAspectControls()
+        sendControlIfConnected { sendMappingConfig() }
+    }
+
+    private fun selectNextMonitorRegion() {
+        monitorRegion = when (monitorRegion) {
+            MonitorRegion.FULL -> MonitorRegion.LEFT_HALF
+            MonitorRegion.LEFT_HALF -> MonitorRegion.RIGHT_HALF
+            MonitorRegion.RIGHT_HALF -> MonitorRegion.CENTER_80
+            else -> MonitorRegion.FULL
+        }
+        renderAspectControls()
+        sendControlIfConnected { sendMappingConfig() }
+    }
+
+    private fun sendMappingConfig() {
+        transport.sendControl(
+            ControlProtocolV1.encodeSetMappingConfig(
+                transport.sessionId,
+                aspectMode,
+                aspectAlignment,
+                monitorRegion,
+            ),
+        )
+    }
+
+    private fun renderAspectControls() {
+        if (!::aspectModeButton.isInitialized) return
+        aspectModeButton.text = when (aspectMode) {
+            AspectRatioMode.FIT_TABLET -> "Proporção: PRESERVAR (barras no tablet)"
+            AspectRatioMode.FIT_MONITOR -> "Proporção: PRESERVAR (barras no monitor)"
+            else -> "Proporção: PREENCHER TELA"
+        }
+        aspectAlignmentButton.isEnabled = aspectMode != AspectRatioMode.STRETCH
+        aspectAlignmentButton.text = when (aspectAlignment) {
+            AspectAlignment.START -> "Alinhamento: INÍCIO (esq. / topo)"
+            AspectAlignment.END -> "Alinhamento: FIM (dir. / base)"
+            else -> "Alinhamento: CENTRALIZADO"
+        }
+        monitorRegionButton.text = when (monitorRegion) {
+            MonitorRegion.FULL -> "Região do monitor: TELA INTEIRA"
+            MonitorRegion.LEFT_HALF -> "Região do monitor: METADE ESQUERDA"
+            MonitorRegion.RIGHT_HALF -> "Região do monitor: METADE DIREITA"
+            MonitorRegion.CENTER_80 -> "Região do monitor: CENTRO 80%"
+            else -> {
+                val x = monitorRegion.leftBps / 100
+                val y = monitorRegion.topBps / 100
+                val w = monitorRegion.widthBps / 100
+                val h = monitorRegion.heightBps / 100
+                "Região do monitor: PERSONALIZADA ($x%, $y% • $w%×$h%)"
+            }
+        }
+    }
+
+    private fun toggleAutoReconnect() {
+        autoReconnectEnabled = !autoReconnectEnabled
+        getPreferences(MODE_PRIVATE)
+            .edit()
+            .putBoolean(AUTO_RECONNECT_PREFERENCE, autoReconnectEnabled)
+            .apply()
+        if (!autoReconnectEnabled) cancelPendingReconnect()
+        renderAutoReconnect()
+    }
+
+    private fun renderAutoReconnect() {
+        if (!::autoReconnectButton.isInitialized) return
+        autoReconnectButton.text = if (autoReconnectEnabled) {
+            "Auto-reconexão: LIGADA"
+        } else {
+            "Auto-reconexão: DESLIGADA"
+        }
     }
 
     private fun togglePenMode() {
@@ -603,9 +883,9 @@ class MainActivity : Activity() {
     private fun renderOutputMode() {
         if (!::outputModeButton.isInitialized) return
         outputModeButton.text = when (outputMode) {
-            0 -> "Saida: MOUSE"
-            1 -> "Saida: CANETA WINDOWS"
-            else -> "Saida: OVERLAY"
+            0 -> "Saída: MOUSE"
+            1 -> "Saída: CANETA WINDOWS"
+            else -> "Saída: OVERLAY"
         }
         renderMainMode()
     }
@@ -815,6 +1095,14 @@ class MainActivity : Activity() {
             append(" dropped=${packetPublisher.droppedFrameCount()}")
             metrics.controlRttUs?.let { append(" rtt=${String.format(Locale.US, "%.2f", it / 1000.0)}ms") }
             metrics.clockUncertaintyUs?.let { append(" ±${String.format(Locale.US, "%.2f", it / 1000.0)}ms") }
+            displayMapping?.let { mapping ->
+                val ratio = StylusSurfaceMapping.formatAspectLabel(
+                    mapping.activeRegionWidthPx,
+                    mapping.activeRegionHeightPx,
+                )
+                appendLine()
+                append("mapping=mode:${mapping.aspectMode} align:${mapping.alignment} target:${mapping.activeRegionWidthPx}x${mapping.activeRegionHeightPx} ($ratio)")
+            }
             if (performance.prepare != null) {
                 appendLine()
                 append("us prep=${timingText(performance.prepare)}")
@@ -830,13 +1118,24 @@ class MainActivity : Activity() {
             append(if (transport === usbTransport) "USB" else "LAN")
             append(" • ${transportStateLabel(transport.state)}")
             metrics.controlRttUs?.let {
-                append(" • ${String.format(Locale.US, "%.1f", it / 1000.0)} ms")
+                if (transport.state == TransportState.CONNECTED) {
+                    append(" • ${String.format(Locale.US, "%.1f", it / 1000.0)} ms")
+                }
             }
-            transport.lastError?.let { append(" • $it") }
+            if (transport.state == TransportState.CONNECTED && aspectMode != AspectRatioMode.STRETCH) {
+                val badge = if (aspectMode == AspectRatioMode.FIT_TABLET) "proporcional (tablet)" else "proporcional (monitor)"
+                append(" • $badge")
+            }
+            reconnectStatusHint?.let { append(" • $it") }
+            transport.lastError?.let {
+                if (transport.state == TransportState.ERROR) append(" • $it")
+            }
         }
-        connectButton.isEnabled = transport.state != TransportState.CONNECTING
-        lanButton.isEnabled = transport.state != TransportState.CONNECTING
-        discoveryButton.isEnabled = transport.state != TransportState.CONNECTING
+        val connecting = transport.state == TransportState.CONNECTING
+        connectButton.isEnabled = !connecting
+        lanButton.isEnabled = !connecting
+        discoveryButton.isEnabled = !connecting
+        disconnectButton.isEnabled = transport.state == TransportState.CONNECTED || reconnectStatusHint != null
         connectButton.text = if (transport === usbTransport && transport.state == TransportState.CONNECTED) {
             "Reconectar USB"
         } else {
@@ -914,6 +1213,7 @@ class MainActivity : Activity() {
         private const val MONITOR_PREFERENCE = "selected_monitor_index"
         private const val OUTPUT_MODE_PREFERENCE = "output_mode"
         private const val OVERLAY_TOOL_PREFERENCE = "overlay_tool"
+        private const val AUTO_RECONNECT_PREFERENCE = "auto_reconnect"
         private const val TWO_FINGER_GESTURE_PREFERENCE = "two_finger_gesture"
         private const val UNBUFFERED_DISPATCH_PREFERENCE = "unbuffered_dispatch"
         private const val LAN_HOST_PREFERENCE = "lan_host"

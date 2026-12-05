@@ -1,12 +1,15 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$hostExecutable = Join-Path $PSScriptRoot 'DeskInk.WindowsHost.exe'
+$hostExecutable = Join-Path $PSScriptRoot 'DeskInk.exe'
 if (-not (Test-Path -LiteralPath $hostExecutable)) {
-    throw "DeskInk.WindowsHost.exe não foi encontrado ao lado deste iniciador."
+    $hostExecutable = Join-Path $PSScriptRoot 'DeskInk.WindowsHost.exe'
+}
+if (-not (Test-Path -LiteralPath $hostExecutable)) {
+    throw "DeskInk.exe não foi encontrado ao lado deste iniciador."
 }
 
-Write-Host 'DeskInk 0.1.0'
+Write-Host 'DeskInk 1.0.0'
 Write-Host 'Mantenha esta janela aberta enquanto usar o tablet.'
 
 $adb = Get-Command adb -ErrorAction SilentlyContinue

@@ -5,7 +5,10 @@
   #error OutputDirectory define is required
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "1.0.0"
+#endif
+#ifndef NumericVersion
+  #define NumericVersion AppVersion
 #endif
 
 [Setup]
@@ -13,6 +16,8 @@ AppId={{5F8DF68C-B483-43D1-A286-9CE0B50D5741}
 AppName=DeskInk
 AppVersion={#AppVersion}
 AppPublisher=DeskInk
+AppPublisherURL=https://github.com/isaquegozzi/deskind
+AppSupportURL=https://github.com/isaquegozzi/deskind/issues
 DefaultDirName={localappdata}\Programs\DeskInk
 DefaultGroupName=DeskInk
 DisableProgramGroupPage=yes
@@ -28,7 +33,7 @@ CloseApplications=yes
 RestartApplications=no
 AppMutex=Local\DeskInk.WindowsApplication
 UninstallDisplayIcon={app}\DeskInk.exe
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumericVersion}.0
 VersionInfoProductName=DeskInk
 VersionInfoDescription=DeskInk Windows Installer
 
@@ -39,9 +44,10 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "Criar atalho na Área de Trabalho"; GroupDescription: "Atalhos adicionais:"; Flags: unchecked
 
 [Files]
-Source: "{#PackageRoot}\DeskInk.WindowsHost.exe"; DestDir: "{app}"; DestName: "DeskInk.exe"; Flags: ignoreversion
+Source: "{#PackageRoot}\DeskInk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageRoot}\DeskInk-Android-{#AppVersion}.apk"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageRoot}\LEIA-ME.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\DeskInk"; Filename: "{app}\DeskInk.exe"; WorkingDir: "{app}"

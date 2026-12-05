@@ -1,5 +1,8 @@
 package com.deskink.android.protocol
 
+import com.deskink.android.input.AspectAlignment
+import com.deskink.android.input.AspectRatioMode
+import com.deskink.android.input.MonitorRegion
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertArrayEquals
@@ -97,6 +100,69 @@ class ControlProtocolV1Test {
         assertEquals(2, shortcut[ProtocolV1Codec.HEADER_BYTES].toInt())
         assertThrows(ProtocolException::class.java) {
             ControlProtocolV1.encodeExecuteShortcut(12L, 8)
+        }
+    }
+
+    @Test
+    fun goodbyeAndSurfaceMappingControlFramesRoundTrip() {
+        val goodbye = ControlProtocolV1.encodeGoodbye(44L)
+        assertEquals(ControlProtocolV1.GOODBYE_TYPE, ControlProtocolV1.peekType(goodbye))
+        assertEquals(ProtocolV1Codec.HEADER_BYTES, goodbye.size)
+
+        val metrics = ControlProtocolV1.encodeSetSurfaceMetrics(44L, 2560, 1600)
+        assertEquals(ControlProtocolV1.SET_SURFACE_METRICS_TYPE, ControlProtocolV1.peekType(metrics))
+        val metricsPayload = ByteBuffer.wrap(metrics, ProtocolV1Codec.HEADER_BYTES, 8)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(2560, metricsPayload.int)
+        assertEquals(1600, metricsPayload.int)
+        assertThrows(ProtocolException::class.java) {
+            ControlProtocolV1.encodeSetSurfaceMetrics(44L, 0, 1600)
+        }
+
+        val region = MonitorRegion(1000, 500, 8000, 9000)
+        val config = ControlProtocolV1.encodeSetMappingConfig(
+            44L,
+            AspectRatioMode.FIT_TABLET,
+            AspectAlignment.END,
+            region,
+        )
+        assertEquals(ControlProtocolV1.SET_MAPPING_CONFIG_TYPE, ControlProtocolV1.peekType(config))
+        val cfgPayload = ByteBuffer.wrap(config, ProtocolV1Codec.HEADER_BYTES, 10)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(AspectRatioMode.FIT_TABLET, cfgPayload.get().toInt() and 0xff)
+        assertEquals(AspectAlignment.END, cfgPayload.get().toInt() and 0xff)
+        assertEquals(1000, cfgPayload.short.toInt() and 0xffff)
+        assertEquals(500, cfgPayload.short.toInt() and 0xffff)
+        assertEquals(8000, cfgPayload.short.toInt() and 0xffff)
+        assertEquals(9000, cfgPayload.short.toInt() and 0xffff)
+
+        val statePayload = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .put(1.toByte())
+            .put(AspectRatioMode.FIT_TABLET.toByte())
+            .put(AspectAlignment.CENTER.toByte())
+            .put(0.toByte())
+            .putInt(1920)
+            .putInt(1080)
+            .putShort(0)
+            .putShort(0)
+            .putShort(10000)
+            .putShort(10000)
+            .array()
+        val state = ControlProtocolV1.decodeDisplayMappingState(
+            controlFrame(ControlProtocolV1.DISPLAY_MAPPING_STATE_TYPE, 44L, statePayload),
+        )
+        assertEquals(44L, state.sessionId)
+        assertEquals(1, state.monitorIndex)
+        assertEquals(AspectRatioMode.FIT_TABLET, state.aspectMode)
+        assertEquals(1920, state.activeRegionWidthPx)
+        assertEquals(1080, state.activeRegionHeightPx)
+        assertEquals(MonitorRegion.FULL, state.region)
+
+        statePayload[3] = 1
+        assertThrows(ProtocolException::class.java) {
+            ControlProtocolV1.decodeDisplayMappingState(
+                controlFrame(ControlProtocolV1.DISPLAY_MAPPING_STATE_TYPE, 44L, statePayload),
+            )
         }
     }
 

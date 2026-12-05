@@ -13,8 +13,9 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionHandler
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.roundToInt
 
@@ -56,12 +57,14 @@ class StylusPacketPublisher(
     private val pointerStates = mutableMapOf<Int, PointerState>()
     private val droppedFrames = AtomicLong()
     private val maximumQueueDepth = AtomicInteger()
+    private val awaitingNeutralAfterReset = AtomicBoolean(false)
     private val prepareTiming = RollingTimingWindow(TIMING_WINDOW_CAPACITY)
     private val encodeTiming = RollingTimingWindow(TIMING_WINDOW_CAPACITY)
     private val queueTiming = RollingTimingWindow(TIMING_WINDOW_CAPACITY)
     private val sendTiming = RollingTimingWindow(TIMING_WINDOW_CAPACITY)
     @Volatile private var cachedPerformance = PerformanceSnapshot()
     @Volatile private var performanceSnapshotAtNs = 0L
+    @Volatile private var displayMapping: DisplayMappingState? = null
     private var sequence = 0L
     private inner class SendTask(
         private val sessionId: Long,
@@ -107,7 +110,21 @@ class StylusPacketPublisher(
         val transport = transportProvider()
         val sessionId = transport.sessionId
         if (transport.state != TransportState.CONNECTED || sessionId == 0L) return
+        if (awaitingNeutralAfterReset.get()) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> return
+                else -> {
+                    pointerStates.clear()
+                    awaitingNeutralAfterReset.set(false)
+                }
+            }
+        }
         val prepareStarted = System.nanoTime()
+        val activeRect = StylusSurfaceMapping.resolveActiveSurfaceRect(
+            surfaceWidth,
+            surfaceHeight,
+            displayMapping,
+        )
 
         val capabilities = currentCapabilities ?: StylusCapabilities()
         for (pointerIndex in 0 until event.pointerCount) {
@@ -150,8 +167,16 @@ class StylusPacketPublisher(
                         PenSample(
                             deltaTimeUs = (sample.timeUs - baseTimeUs).coerceIn(0, UINT_MAX),
                             stateGeneration = sample.generation,
-                            xNormalized = normalizeCoordinate(sample.x, surfaceWidth),
-                            yNormalized = normalizeCoordinate(sample.y, surfaceHeight),
+                            xNormalized = StylusSurfaceMapping.normalizeCoordinateInRect(
+                                sample.x,
+                                activeRect.left,
+                                activeRect.width,
+                            ),
+                            yNormalized = StylusSurfaceMapping.normalizeCoordinateInRect(
+                                sample.y,
+                                activeRect.top,
+                                activeRect.height,
+                            ),
                             pressureNormalized = normalizeAxis(sample.pressure, capabilities.pressure),
                             distanceNormalized = normalizeAxis(sample.distance, capabilities.distance),
                             tiltCentidegrees = radiansToCentidegrees(sample.tilt, 0, 9000),
@@ -173,6 +198,15 @@ class StylusPacketPublisher(
             }
         }
         prepareTiming.record(System.nanoTime() - prepareStarted)
+    }
+
+    fun updateDisplayMapping(mapping: DisplayMappingState?) {
+        displayMapping = mapping
+    }
+
+    fun resetForNewSession() {
+        sender.queue.clear()
+        awaitingNeutralAfterReset.set(true)
     }
 
     fun droppedFrameCount(): Long = droppedFrames.get()

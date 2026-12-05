@@ -1,4 +1,8 @@
-param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug')
+param(
+    [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
+    [string]$Version = '',
+    [int]$VersionCode = 0
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -39,7 +43,14 @@ $env:Path = (@(
 ) + $cleanPath | Select-Object -Unique) -join ';'
 
 $task = if ($Configuration -eq 'Release') { 'assembleRelease' } else { 'assembleDebug' }
-& $wrapper --no-daemon $task -p $androidRoot
+$gradleArgs = @('--no-daemon', $task, '-p', $androidRoot)
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $gradleArgs += "-PdeskinkVersion=$Version"
+}
+if ($VersionCode -gt 0) {
+    $gradleArgs += "-PdeskinkVersionCode=$VersionCode"
+}
+& $wrapper @gradleArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Android build falhou: $task"
 }

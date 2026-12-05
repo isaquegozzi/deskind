@@ -183,6 +183,10 @@ O control channel usa frames com o mesmo header v1 e framing TCP `u32 length`:
 HELLO      (0x01): payload clientNonce u64; sessionId=0
 HELLO_ACK  (0x02): sessionId no header + bindToken[16] + monitorCount u8 + selectedMonitorIndex u8
 INPUT_BIND (0x03): sessionId no header + o mesmo bindToken de 16 bytes
+PING       (0x04): sessionId no header + clientTimeUs i64
+PONG       (0x05): sessionId no header + clientTimeUs i64 + hostReceiveUs i64 + hostSendUs i64
+GOODBYE    (0x06): sessionId no header + payload vazio (desconexão limpa solicitada pelo cliente)
+SET_CLOCK_SYNC (0x07): sessionId no header + hostMinusClientUs i64 + uncertaintyUs u32
 SET_MOUSE_MODE (0x20): sessionId no header + u8 (0=click/drag, 1=pen scroll)
 SET_MONITOR (0x21): sessionId no header + monitorIndex u8
 SET_OVERLAY_TOOL (0x22): sessionId + u8 (0=pen, 1=highlighter, 2=eraser)
@@ -191,7 +195,20 @@ SET_OVERLAY_MODE (0x24): sessionId + u8 (0=hidden, 1=click-through, 2=interactiv
 SET_OUTPUT_MODE (0x25): sessionId + u8 (0=mouse, 1=synthetic pen, 2=overlay)
 EXECUTE_SHORTCUT (0x26): sessionId + u8 allowlisted (copy, paste, find, page up,
 page down, media play/pause, volume down ou volume up)
+SET_SURFACE_METRICS (0x27): sessionId + surfaceWidthPx u32 + surfaceHeightPx u32 (1..32768)
+SET_MAPPING_CONFIG (0x28): sessionId + aspectMode u8 (0=stretch, 1=fit-tablet, 2=fit-monitor) +
+alignment u8 (0=center, 1=start, 2=end) + regionLeftBps u16 + regionTopBps u16 +
+regionWidthBps u16 + regionHeightBps u16 (escala 0..10000 = 0..100%, mínimo 500)
+DISPLAY_MAPPING_STATE (0x29): host -> cliente; sessionId + monitorIndex u8 + aspectMode u8 +
+alignment u8 + reserved u8 (0) + activeRegionWidthPx u32 + activeRegionHeightPx u32 +
+regionLeftBps u16 + regionTopBps u16 + regionWidthBps u16 + regionHeightBps u16
 ```
+
+Os frames `SET_SURFACE_METRICS`, `SET_MAPPING_CONFIG` e `DISPLAY_MAPPING_STATE` (v1.0)
+permitem sincronizar dimensões da superfície do tablet, modo de preservação de proporção e
+região ativa do monitor sem alterar `INPUT_BATCH` (`0x10`) nem o vetor de teste compartilhado.
+O host envia `DISPLAY_MAPPING_STATE` apenas para clientes que anunciaram suporte via
+`SET_SURFACE_METRICS` ou `SET_MAPPING_CONFIG`, mantendo compatibilidade retroativa total.
 
 O receiver aceita input somente após comparar o token em tempo constante. Ambos
 os listeners usam apenas `127.0.0.1`; ADB fornece os sockets através de

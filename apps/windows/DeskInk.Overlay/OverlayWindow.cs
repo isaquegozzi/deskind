@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using DeskInk.Core.Input;
 using DeskInk.Core.Overlay;
 
 namespace DeskInk.Overlay;
@@ -10,15 +11,19 @@ internal sealed class OverlayWindow : Form
     private readonly Dictionary<int, OverlayStrokeDocument> _documents = [];
     private OverlayStrokeDocument _document;
     private int _monitorIndex;
+    private CoordinateMappingSettings _mappingSettings = CoordinateMappingSettings.Default;
+    private SurfaceSize? _tabletSurface;
+    private DesktopCoordinateMapper? _coordinateMapper;
     private bool _clickThrough = true;
     private bool _overlayVisible = true;
 
-    public OverlayWindow(int monitorIndex)
+    public OverlayWindow(int monitorIndex, CoordinateMappingSettings? initialMapping = null)
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
+        if (initialMapping is { IsValid: true } mapping) _mappingSettings = mapping;
         _document = GetDocument(monitorIndex);
         SetMonitor(monitorIndex);
     }
@@ -39,16 +44,17 @@ internal sealed class OverlayWindow : Form
 
     public void Apply(OverlayInputAction action)
     {
+        var point = MapInputPoint(action.Point);
         switch (action.Kind)
         {
             case OverlayInputActionKind.BeginStroke:
                 _document.BeginStroke(
                     action.Tool,
-                    action.Point,
+                    point,
                     DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 break;
             case OverlayInputActionKind.AppendPoint:
-                _document.AppendPoint(action.Point);
+                _document.AppendPoint(point);
                 break;
             case OverlayInputActionKind.EndStroke:
                 _document.EndStroke();
@@ -57,7 +63,7 @@ internal sealed class OverlayWindow : Form
                 _document.CancelStroke();
                 break;
             case OverlayInputActionKind.EraseAt:
-                _document.EraseAt(action.Point);
+                _document.EraseAt(point);
                 break;
         }
     }
@@ -80,12 +86,58 @@ internal sealed class OverlayWindow : Form
     public void SetMonitor(int monitorIndex)
     {
         var screens = Screen.AllScreens;
+        if (screens.Length == 0)
+            throw new InvalidOperationException("No displays available");
         if (monitorIndex < 0 || monitorIndex >= screens.Length)
             throw new ArgumentOutOfRangeException(nameof(monitorIndex));
         _monitorIndex = monitorIndex;
         _document = GetDocument(monitorIndex);
         Bounds = screens[monitorIndex].Bounds;
+        RebuildCoordinateMapper(screens[monitorIndex].Bounds);
         RenderDocument();
+    }
+
+    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface)
+    {
+        if (!settings.IsValid) throw new ArgumentException("Invalid mapping settings", nameof(settings));
+        _mappingSettings = settings;
+        _tabletSurface = tabletSurface;
+        var screens = Screen.AllScreens;
+        if (screens.Length > 0)
+        {
+            var clampedIndex = Math.Clamp(_monitorIndex, 0, screens.Length - 1);
+            RebuildCoordinateMapper(screens[clampedIndex].Bounds);
+        }
+    }
+
+    private void RebuildCoordinateMapper(Rectangle monitorBounds)
+    {
+        if (monitorBounds.Width <= 0 || monitorBounds.Height <= 0) return;
+        var target = new DesktopRectangle(
+            monitorBounds.Left,
+            monitorBounds.Top,
+            monitorBounds.Width,
+            monitorBounds.Height);
+        var virtualBounds = SystemInformation.VirtualScreen;
+        var virtualDesktop = virtualBounds.Width > 0 && virtualBounds.Height > 0
+            ? new DesktopRectangle(
+                virtualBounds.Left,
+                virtualBounds.Top,
+                virtualBounds.Width,
+                virtualBounds.Height)
+            : target;
+        _coordinateMapper = new DesktopCoordinateMapper(
+            target,
+            virtualDesktop,
+            _mappingSettings,
+            _tabletSurface);
+    }
+
+    private OverlayPoint MapInputPoint(OverlayPoint point)
+    {
+        if (_coordinateMapper is null) return point;
+        var mapped = _coordinateMapper.MapToMonitorNormalized(point.XNormalized, point.YNormalized);
+        return new OverlayPoint((ushort)mapped.X, (ushort)mapped.Y, point.PressureNormalized);
     }
 
     public void SetClickThrough(bool clickThrough)

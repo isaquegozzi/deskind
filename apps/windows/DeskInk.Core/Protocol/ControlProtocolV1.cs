@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using DeskInk.Core.Input;
 using DeskInk.Core.Overlay;
 using DeskInk.Core.Transport;
 
@@ -21,6 +22,9 @@ public enum ControlMessageType : byte
     SetOverlayMode = 0x24,
     SetOutputMode = 0x25,
     ExecuteShortcut = 0x26,
+    SetSurfaceMetrics = 0x27,
+    SetMappingConfig = 0x28,
+    DisplayMappingState = 0x29,
     LanPairChallenge = 0x30,
     LanPairConfirm = 0x31,
     LanPairAck = 0x32,
@@ -63,6 +67,14 @@ public enum ShortcutCommand : byte
     VolumeUp = 7,
 }
 public readonly record struct ExecuteShortcutMessage(ulong SessionId, ShortcutCommand Command);
+public readonly record struct SetSurfaceMetricsMessage(ulong SessionId, int WidthPx, int HeightPx);
+public readonly record struct SetMappingConfigMessage(ulong SessionId, CoordinateMappingSettings Settings);
+public readonly record struct DisplayMappingStateMessage(
+    ulong SessionId,
+    byte MonitorIndex,
+    CoordinateMappingSettings Settings,
+    int ActiveRegionWidthPx,
+    int ActiveRegionHeightPx);
 public readonly record struct LanPairChallengeMessage(byte[] CertificateFingerprint);
 public readonly record struct LanPairAckMessage(
     ulong SessionId,
@@ -238,6 +250,124 @@ public static class ControlProtocolV1
         if (!Enum.IsDefined(typeof(ShortcutCommand), payload[0]))
             throw new ProtocolException($"Unknown shortcut command: {payload[0]}");
         return new ExecuteShortcutMessage(sessionId, (ShortcutCommand)payload[0]);
+    }
+
+    public static byte[] EncodeGoodbye(ulong sessionId)
+    {
+        if (sessionId == 0) throw new ProtocolException("GOODBYE session is zero");
+        return Encode(ControlMessageType.Goodbye, sessionId, 0, _ => { });
+    }
+
+    public static ulong DecodeGoodbye(ReadOnlySpan<byte> frame)
+    {
+        _ = Validate(frame, ControlMessageType.Goodbye, 0);
+        return ReadSession(frame, "GOODBYE");
+    }
+
+    public static byte[] EncodeSetSurfaceMetrics(SetSurfaceMetricsMessage message)
+    {
+        if (message.SessionId == 0) throw new ProtocolException("SET_SURFACE_METRICS session is zero");
+        if (!new SurfaceSize(message.WidthPx, message.HeightPx).IsValid)
+            throw new ProtocolException("Invalid tablet surface dimensions");
+        return Encode(ControlMessageType.SetSurfaceMetrics, message.SessionId, 8, payload =>
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(payload[0..4], checked((uint)message.WidthPx));
+            BinaryPrimitives.WriteUInt32LittleEndian(payload[4..8], checked((uint)message.HeightPx));
+        });
+    }
+
+    public static SetSurfaceMetricsMessage DecodeSetSurfaceMetrics(ReadOnlySpan<byte> frame)
+    {
+        var payload = Validate(frame, ControlMessageType.SetSurfaceMetrics, 8);
+        var sessionId = ReadSession(frame, "SET_SURFACE_METRICS");
+        var width = BinaryPrimitives.ReadUInt32LittleEndian(payload[0..4]);
+        var height = BinaryPrimitives.ReadUInt32LittleEndian(payload[4..8]);
+        if (width is 0 or > SurfaceSize.MaximumDimension || height is 0 or > SurfaceSize.MaximumDimension)
+            throw new ProtocolException("Invalid tablet surface dimensions");
+        return new SetSurfaceMetricsMessage(sessionId, (int)width, (int)height);
+    }
+
+    public static byte[] EncodeSetMappingConfig(SetMappingConfigMessage message)
+    {
+        if (message.SessionId == 0) throw new ProtocolException("SET_MAPPING_CONFIG session is zero");
+        if (!message.Settings.IsValid) throw new ProtocolException("Invalid mapping settings");
+        return Encode(ControlMessageType.SetMappingConfig, message.SessionId, 10, payload =>
+        {
+            payload[0] = (byte)message.Settings.AspectMode;
+            payload[1] = (byte)message.Settings.Alignment;
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[2..4], message.Settings.MonitorRegion.LeftBps);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[4..6], message.Settings.MonitorRegion.TopBps);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[6..8], message.Settings.MonitorRegion.WidthBps);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[8..10], message.Settings.MonitorRegion.HeightBps);
+        });
+    }
+
+    public static SetMappingConfigMessage DecodeSetMappingConfig(ReadOnlySpan<byte> frame)
+    {
+        var payload = Validate(frame, ControlMessageType.SetMappingConfig, 10);
+        var sessionId = ReadSession(frame, "SET_MAPPING_CONFIG");
+        if (!Enum.IsDefined(typeof(AspectRatioMode), payload[0]))
+            throw new ProtocolException($"Unknown aspect ratio mode: {payload[0]}");
+        if (!Enum.IsDefined(typeof(AspectAlignment), payload[1]))
+            throw new ProtocolException($"Unknown aspect alignment: {payload[1]}");
+        var region = new MonitorRegion(
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[2..4]),
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[4..6]),
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[6..8]),
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[8..10]));
+        var settings = new CoordinateMappingSettings(
+            (AspectRatioMode)payload[0],
+            (AspectAlignment)payload[1],
+            region);
+        if (!settings.IsValid) throw new ProtocolException("Invalid monitor region in SET_MAPPING_CONFIG");
+        return new SetMappingConfigMessage(sessionId, settings);
+    }
+
+    public static byte[] EncodeDisplayMappingState(DisplayMappingStateMessage message)
+    {
+        if (message.SessionId == 0) throw new ProtocolException("DISPLAY_MAPPING_STATE session is zero");
+        if (!message.Settings.IsValid) throw new ProtocolException("Invalid mapping settings");
+        if (!new SurfaceSize(message.ActiveRegionWidthPx, message.ActiveRegionHeightPx).IsValid)
+            throw new ProtocolException("Invalid active monitor dimensions");
+        return Encode(ControlMessageType.DisplayMappingState, message.SessionId, 20, payload =>
+        {
+            payload[0] = message.MonitorIndex;
+            payload[1] = (byte)message.Settings.AspectMode;
+            payload[2] = (byte)message.Settings.Alignment;
+            payload[3] = 0;
+            BinaryPrimitives.WriteUInt32LittleEndian(payload[4..8], checked((uint)message.ActiveRegionWidthPx));
+            BinaryPrimitives.WriteUInt32LittleEndian(payload[8..12], checked((uint)message.ActiveRegionHeightPx));
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[12..14], message.Settings.MonitorRegion.LeftBps);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[14..16], message.Settings.MonitorRegion.TopBps);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[16..18], message.Settings.MonitorRegion.WidthBps);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[18..20], message.Settings.MonitorRegion.HeightBps);
+        });
+    }
+
+    public static DisplayMappingStateMessage DecodeDisplayMappingState(ReadOnlySpan<byte> frame)
+    {
+        var payload = Validate(frame, ControlMessageType.DisplayMappingState, 20);
+        var sessionId = ReadSession(frame, "DISPLAY_MAPPING_STATE");
+        if (!Enum.IsDefined(typeof(AspectRatioMode), payload[1]))
+            throw new ProtocolException($"Unknown aspect ratio mode: {payload[1]}");
+        if (!Enum.IsDefined(typeof(AspectAlignment), payload[2]))
+            throw new ProtocolException($"Unknown aspect alignment: {payload[2]}");
+        if (payload[3] != 0) throw new ProtocolException("Reserved byte in DISPLAY_MAPPING_STATE is non-zero");
+        var width = BinaryPrimitives.ReadUInt32LittleEndian(payload[4..8]);
+        var height = BinaryPrimitives.ReadUInt32LittleEndian(payload[8..12]);
+        if (width is 0 or > SurfaceSize.MaximumDimension || height is 0 or > SurfaceSize.MaximumDimension)
+            throw new ProtocolException("Invalid active monitor dimensions");
+        var region = new MonitorRegion(
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[12..14]),
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[14..16]),
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[16..18]),
+            BinaryPrimitives.ReadUInt16LittleEndian(payload[18..20]));
+        var settings = new CoordinateMappingSettings(
+            (AspectRatioMode)payload[1],
+            (AspectAlignment)payload[2],
+            region);
+        if (!settings.IsValid) throw new ProtocolException("Invalid monitor region in DISPLAY_MAPPING_STATE");
+        return new DisplayMappingStateMessage(sessionId, payload[0], settings, (int)width, (int)height);
     }
 
     public static byte[] EncodeLanPairChallenge(ReadOnlySpan<byte> certificateFingerprint)

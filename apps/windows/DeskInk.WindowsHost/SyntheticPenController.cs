@@ -8,6 +8,8 @@ namespace DeskInk.WindowsHost;
 public sealed class SyntheticPenController : IDisposable
 {
     private DesktopCoordinateMapper _mapper;
+    private CoordinateMappingSettings _mappingSettings;
+    private SurfaceSize? _tabletSurface;
     private readonly IntPtr _device;
     private readonly object _injectionGate = new();
     private readonly PointerTypeInfo[] _pointerBuffer = new PointerTypeInfo[1];
@@ -17,21 +19,33 @@ public sealed class SyntheticPenController : IDisposable
     private int _disposed;
     private bool _pointerInRange;
 
-    private SyntheticPenController(DesktopCoordinateMapper mapper, string monitorDescription, IntPtr device)
+    private SyntheticPenController(
+        DesktopCoordinateMapper mapper,
+        string monitorDescription,
+        IntPtr device,
+        CoordinateMappingSettings mappingSettings,
+        SurfaceSize? tabletSurface)
     {
         _mapper = mapper;
         MonitorDescription = monitorDescription;
         _device = device;
+        _mappingSettings = mappingSettings;
+        _tabletSurface = tabletSurface;
     }
 
     public string MonitorDescription { get; private set; }
     public int MonitorIndex { get; private set; }
     public int MonitorCount => Screen.AllScreens.Length;
+    public DesktopRectangle ActiveMonitorRegion => Volatile.Read(ref _mapper).ActiveMonitorRegion;
+    public DesktopRectangle EffectiveDestination => Volatile.Read(ref _mapper).EffectiveDestination;
     public string MetricsText =>
         $"events={Interlocked.Read(ref _injected)} " +
         $"down={Interlocked.Read(ref _down)} up={Interlocked.Read(ref _up)}";
 
-    public static SyntheticPenController Create(int monitorIndex)
+    public static SyntheticPenController Create(
+        int monitorIndex,
+        CoordinateMappingSettings? mappingSettings = null,
+        SurfaceSize? tabletSurface = null)
     {
         if (!Environment.Is64BitProcess)
             throw new PlatformNotSupportedException("Synthetic pen host requires the win-x64 runtime");
@@ -39,12 +53,13 @@ public sealed class SyntheticPenController : IDisposable
             Marshal.SizeOf<PointerTypeInfo>() != 128)
             throw new PlatformNotSupportedException("Unexpected Win32 synthetic pointer structure layout");
 
-        var (mapper, description) = CreateMonitorMapping(monitorIndex);
+        var settings = mappingSettings ?? CoordinateMappingSettings.Default;
+        var (mapper, description) = CreateMonitorMapping(monitorIndex, settings, tabletSurface);
 
         var device = CreateSyntheticPointerDevice(PointerInputType.Pen, 1, PointerFeedbackMode.Default);
         if (device == IntPtr.Zero)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateSyntheticPointerDevice failed");
-        return new SyntheticPenController(mapper, description, device)
+        return new SyntheticPenController(mapper, description, device, settings, tabletSurface)
         {
             MonitorIndex = monitorIndex,
         };
@@ -52,15 +67,32 @@ public sealed class SyntheticPenController : IDisposable
 
     public void SetMonitor(int monitorIndex)
     {
-        var (mapper, description) = CreateMonitorMapping(monitorIndex);
+        var (mapper, description) = CreateMonitorMapping(monitorIndex, _mappingSettings, _tabletSurface);
         Volatile.Write(ref _mapper, mapper);
         MonitorDescription = description;
         MonitorIndex = monitorIndex;
     }
 
-    private static (DesktopCoordinateMapper Mapper, string Description) CreateMonitorMapping(int monitorIndex)
+    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface)
     {
         var screens = Screen.AllScreens;
+        var targetIndex = screens.Length > 0 ? Math.Clamp(MonitorIndex, 0, screens.Length - 1) : 0;
+        var (mapper, description) = CreateMonitorMapping(targetIndex, settings, tabletSurface);
+        _mappingSettings = settings;
+        _tabletSurface = tabletSurface;
+        Volatile.Write(ref _mapper, mapper);
+        MonitorDescription = description;
+        MonitorIndex = targetIndex;
+    }
+
+    private static (DesktopCoordinateMapper Mapper, string Description) CreateMonitorMapping(
+        int monitorIndex,
+        CoordinateMappingSettings settings,
+        SurfaceSize? tabletSurface)
+    {
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0)
+            throw new InvalidOperationException("Nenhum monitor foi detectado no Windows.");
         if (monitorIndex < 0 || monitorIndex >= screens.Length)
             throw new ArgumentOutOfRangeException(nameof(monitorIndex),
                 $"Monitor index must be between 0 and {screens.Length - 1}");
@@ -73,7 +105,7 @@ public sealed class SyntheticPenController : IDisposable
         var description = $"{monitorIndex}: {screen.DeviceName} " +
             $"[{screen.Bounds.Left},{screen.Bounds.Top} {screen.Bounds.Width}x{screen.Bounds.Height}] " +
             $"primary={screen.Primary}";
-        return (new DesktopCoordinateMapper(target, virtualDesktop), description);
+        return (new DesktopCoordinateMapper(target, virtualDesktop, settings, tabletSurface), description);
     }
 
     public void Apply(SyntheticPenAction action)

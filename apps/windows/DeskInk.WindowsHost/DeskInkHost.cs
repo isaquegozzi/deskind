@@ -1,9 +1,10 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using DeskInk.Core;
 using DeskInk.Core.Input;
 using DeskInk.Core.Overlay;
@@ -15,6 +16,10 @@ namespace DeskInk.WindowsHost;
 
 public sealed class DeskInkHost : IAsyncDisposable
 {
+    private const int SioUdpConnReset = -1744830452;
+    private const int LanHandshakeTimeoutMs = 15_000;
+    private const double LanStaleSessionSeconds = 8.0;
+
     private readonly TcpListener _controlListener = new(IPAddress.Loopback, DeskInkConstants.ControlPort);
     private readonly TcpListener _inputListener = new(IPAddress.Loopback, DeskInkConstants.InputPort);
     private readonly TcpListener? _lanControlListener;
@@ -22,15 +27,29 @@ public sealed class DeskInkHost : IAsyncDisposable
     private readonly UdpClient? _lanDiscoveryListener;
     private readonly LanPairingIdentity? _lanIdentity;
     private readonly SemaphoreSlim _lanPairingGate = new(1, 1);
+    private readonly object _lanConnectionGate = new();
+    private readonly object _usbConnectionGate = new();
+    private readonly object _mappingGate = new();
     private readonly SessionRegistry _sessions = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly MouseInputController? _mouseInput;
     private readonly SyntheticPenController? _penInput;
     private readonly OverlayWindowController? _overlay;
     private readonly KeyboardShortcutController? _shortcutInput;
+    private readonly bool _persistSettings;
+    private readonly bool _lanRequested;
+    private readonly IReadOnlyList<string> _lanAddresses;
     private readonly byte _monitorCount;
     private readonly byte _initialMonitorIndex;
     private readonly DeskInkOutputMode _initialOutputMode;
+
+    private CancellationTokenSource? _activeLanControlCts;
+    private IPAddress? _activeLanPeerAddress;
+    private long _lastLanActivityTimestamp;
+    private CancellationTokenSource? _activeUsbControlCts;
+
+    private CoordinateMappingSettings _mappingSettings;
+    private SurfaceSize? _tabletSurface;
     private long _usbControlSession;
     private long _usbInputSession;
     private long _lanControlSession;
@@ -40,20 +59,38 @@ public sealed class DeskInkHost : IAsyncDisposable
     private int _statusTransport;
     private int _statusMonitorIndex;
     private int _statusOutputMode;
+    private string? _lanError;
+    private string _adbStatus;
+    private string? _lastError;
 
     public DeskInkHost(
         MouseInputController? mouseInput = null,
         SyntheticPenController? penInput = null,
         OverlayWindowController? overlay = null,
         KeyboardShortcutController? shortcutInput = null,
-        bool enableLan = false)
+        bool enableLan = false,
+        CoordinateMappingSettings? initialMapping = null,
+        bool persistSettings = false,
+        bool tolerateLanInitError = false,
+        string? initialWarning = null)
     {
         _mouseInput = mouseInput;
         _penInput = penInput;
         _overlay = overlay;
         _shortcutInput = shortcutInput;
-        _monitorCount = checked((byte)(mouseInput?.MonitorCount ?? penInput?.MonitorCount ?? overlay?.MonitorCount ?? 1));
-        _initialMonitorIndex = checked((byte)(mouseInput?.MonitorIndex ?? penInput?.MonitorIndex ?? overlay?.MonitorIndex ?? 0));
+        _persistSettings = persistSettings;
+        _lanRequested = enableLan;
+        _mappingSettings = initialMapping is { IsValid: true } valid ? valid : CoordinateMappingSettings.Default;
+        _lanAddresses = enableLan ? DiscoverLocalIpv4Addresses() : [];
+        _adbStatus = "Aguardando verificação USB/ADB...";
+        _lastError = initialWarning;
+        _monitorCount = checked((byte)Math.Max(
+            1,
+            mouseInput?.MonitorCount ?? penInput?.MonitorCount ?? overlay?.MonitorCount ?? 1));
+        _initialMonitorIndex = checked((byte)Math.Clamp(
+            mouseInput?.MonitorIndex ?? penInput?.MonitorIndex ?? overlay?.MonitorIndex ?? 0,
+            0,
+            _monitorCount - 1));
         _initialOutputMode = mouseInput is not null
             ? DeskInkOutputMode.Mouse
             : penInput is not null
@@ -62,12 +99,29 @@ public sealed class DeskInkHost : IAsyncDisposable
         _statusMonitorIndex = _initialMonitorIndex;
         _statusOutputMode = (int)_initialOutputMode;
         if (_initialOutputMode != DeskInkOutputMode.Overlay) _overlay?.SetOverlayVisible(false);
+
         if (enableLan)
         {
-            _lanControlListener = new TcpListener(IPAddress.Any, DeskInkConstants.LanControlPort);
-            _lanInputListener = new UdpClient(new IPEndPoint(IPAddress.Any, DeskInkConstants.LanInputPort));
-            _lanDiscoveryListener = new UdpClient(new IPEndPoint(IPAddress.Any, DeskInkConstants.LanDiscoveryPort));
-            _lanIdentity = LanHostIdentityStore.LoadOrCreate();
+            try
+            {
+                _lanControlListener = new TcpListener(IPAddress.Any, DeskInkConstants.LanControlPort);
+                _lanInputListener = CreateUdpListener(DeskInkConstants.LanInputPort);
+                _lanDiscoveryListener = CreateUdpListener(DeskInkConstants.LanDiscoveryPort);
+                _lanIdentity = LanHostIdentityStore.LoadOrCreate();
+            }
+            catch (Exception exception) when (tolerateLanInitError)
+            {
+                _lanControlListener?.Stop();
+                _lanInputListener?.Dispose();
+                _lanDiscoveryListener?.Dispose();
+                _lanIdentity?.Dispose();
+                _lanControlListener = null;
+                _lanInputListener = null;
+                _lanDiscoveryListener = null;
+                _lanIdentity = null;
+                _lanError = $"LAN indisponível: {exception.Message}";
+                Console.Error.WriteLine($"LAN INIT WARNING {exception.GetType().Name}: {exception.Message}");
+            }
         }
     }
 
@@ -77,25 +131,200 @@ public sealed class DeskInkHost : IAsyncDisposable
         var usbControl = unchecked((ulong)Interlocked.Read(ref _usbControlSession));
         var usbInput = unchecked((ulong)Interlocked.Read(ref _usbInputSession));
         var lanControl = unchecked((ulong)Interlocked.Read(ref _lanControlSession));
-        var sessionId = transport switch
+
+        var controlConnected = false;
+        var inputConnected = false;
+        ulong sessionId = 0;
+        var effectiveTransport = HostTransportKind.None;
+
+        if (transport == HostTransportKind.UsbAdb && (usbControl != 0 || usbInput != 0))
         {
-            HostTransportKind.UsbAdb when usbInput != 0 => usbInput,
-            HostTransportKind.Lan when lanControl != 0 => lanControl,
-            _ when usbInput != 0 => usbInput,
-            _ when lanControl != 0 => lanControl,
-            _ => 0UL,
-        };
+            effectiveTransport = HostTransportKind.UsbAdb;
+            controlConnected = usbControl != 0;
+            inputConnected = usbInput != 0;
+            sessionId = usbInput != 0 ? usbInput : usbControl;
+        }
+        else if (transport == HostTransportKind.Lan && lanControl != 0)
+        {
+            effectiveTransport = HostTransportKind.Lan;
+            controlConnected = true;
+            inputConnected = true;
+            sessionId = lanControl;
+        }
+        else if (usbControl != 0 || usbInput != 0)
+        {
+            effectiveTransport = HostTransportKind.UsbAdb;
+            controlConnected = usbControl != 0;
+            inputConnected = usbInput != 0;
+            sessionId = usbInput != 0 ? usbInput : usbControl;
+        }
+        else if (lanControl != 0)
+        {
+            effectiveTransport = HostTransportKind.Lan;
+            controlConnected = true;
+            inputConnected = true;
+            sessionId = lanControl;
+        }
+
+        var monitorIndex = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+        CoordinateMappingSettings mapping;
+        SurfaceSize? tabletSurface;
+        lock (_mappingGate)
+        {
+            mapping = _mappingSettings;
+            tabletSurface = _tabletSurface;
+        }
+
+        var monitorBounds = MouseInputController.GetMonitorBounds(monitorIndex);
+        var activeRegion = mapping.MonitorRegion.ResolveWithin(monitorBounds);
+        var effectiveDest = CoordinateMappingMath.ResolveEffectiveMonitorArea(monitorBounds, mapping, tabletSurface);
         var lastInput = Interlocked.Read(ref _lastInputTimestamp);
+
         return new HostStatusSnapshot(
-            transport == HostTransportKind.UsbAdb ? usbControl != 0 : lanControl != 0,
-            transport == HostTransportKind.UsbAdb ? usbInput != 0 : lanControl != 0,
-            transport,
+            controlConnected,
+            inputConnected,
+            effectiveTransport,
             sessionId == 0 ? null : sessionId,
-            checked((byte)Volatile.Read(ref _statusMonitorIndex)),
+            monitorIndex,
+            _monitorCount,
             (DeskInkOutputMode)Volatile.Read(ref _statusOutputMode),
             Interlocked.Read(ref _statusFrames),
             Interlocked.Read(ref _statusSamples),
-            lastInput == 0 ? null : Stopwatch.GetElapsedTime(lastInput).TotalMilliseconds);
+            lastInput == 0 ? null : Stopwatch.GetElapsedTime(lastInput).TotalMilliseconds,
+            _lanRequested && _lanIdentity is not null && _lanError is null,
+            _lanIdentity?.ComparisonCode,
+            _lanAddresses,
+            Volatile.Read(ref _lanError),
+            Volatile.Read(ref _adbStatus),
+            Volatile.Read(ref _lastError),
+            mapping,
+            activeRegion,
+            effectiveDest,
+            tabletSurface,
+            _penInput is not null);
+    }
+
+    public Task<string> ConfigureAdbUsbAsync() => Task.Run(() =>
+    {
+        var result = AdbBootstrapper.ConfigureUsbReverse();
+        Volatile.Write(ref _adbStatus, result);
+        Console.WriteLine($"ADB STATUS:       {result}");
+        return result;
+    });
+
+    public void UpdateMappingSettings(CoordinateMappingSettings settings, bool pushToClient = true)
+    {
+        if (!settings.IsValid)
+            throw new ArgumentException("Configuração de proporção ou região ativa inválida.", nameof(settings));
+
+        SurfaceSize? tabletSurface;
+        byte monitorIndex;
+        lock (_mappingGate)
+        {
+            _mappingSettings = settings;
+            tabletSurface = _tabletSurface;
+            monitorIndex = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+        }
+
+        ApplyMappingToControllers(settings, tabletSurface);
+        if (_persistSettings)
+        {
+            if (!HostSettingsStore.TrySave(new HostPersistedSettings(settings, monitorIndex), out var saveError))
+            {
+                Volatile.Write(ref _lastError, saveError);
+            }
+        }
+        if (pushToClient) PushDisplayMappingToActiveSession();
+    }
+
+    public void SelectMonitorFromHost(byte monitorIndex)
+    {
+        var count = Math.Max(1, MouseInputController.DescribeMonitors().Count);
+        if (monitorIndex >= count)
+            throw new ArgumentOutOfRangeException(nameof(monitorIndex), "Monitor selecionado não existe.");
+
+        Volatile.Write(ref _statusMonitorIndex, monitorIndex);
+        if (_sessions.GetCurrent() is { } activeSession)
+        {
+            activeSession.MonitorIndex = monitorIndex;
+        }
+        ApplyMonitorToControllers(monitorIndex);
+
+        CoordinateMappingSettings settings;
+        lock (_mappingGate) settings = _mappingSettings;
+        if (_persistSettings)
+        {
+            if (!HostSettingsStore.TrySave(new HostPersistedSettings(settings, monitorIndex), out var saveError))
+            {
+                Volatile.Write(ref _lastError, saveError);
+            }
+        }
+        PushDisplayMappingToActiveSession();
+    }
+
+    public void ClearLastError() => Volatile.Write(ref _lastError, null);
+
+    private void ApplyMappingToControllers(CoordinateMappingSettings settings, SurfaceSize? tabletSurface)
+    {
+        try { _mouseInput?.SetMapping(settings, tabletSurface); }
+        catch (Exception exception) { RecordNonFatalError("Mapeamento de mouse", exception); }
+
+        try { _penInput?.SetMapping(settings, tabletSurface); }
+        catch (Exception exception) { RecordNonFatalError("Mapeamento de caneta", exception); }
+
+        try { _overlay?.SetMapping(settings, tabletSurface); }
+        catch (Exception exception) { RecordNonFatalError("Mapeamento de overlay", exception); }
+    }
+
+    private void ApplyMonitorToControllers(byte monitorIndex)
+    {
+        try { _mouseInput?.SetMonitor(monitorIndex); }
+        catch (Exception exception) { RecordNonFatalError("Troca de monitor (mouse)", exception); }
+
+        try { _penInput?.SetMonitor(monitorIndex); }
+        catch (Exception exception) { RecordNonFatalError("Troca de monitor (caneta)", exception); }
+
+        try { _overlay?.SetMonitor(monitorIndex); }
+        catch (Exception exception) { RecordNonFatalError("Troca de monitor (overlay)", exception); }
+    }
+
+    private void RecordNonFatalError(string context, Exception exception)
+    {
+        Volatile.Write(ref _lastError, $"{context}: {exception.Message}");
+        Console.Error.WriteLine($"HOST WARNING [{context}] {exception.GetType().Name}: {exception.Message}");
+    }
+
+    private byte[] BuildDisplayMappingFrame(HostSession session)
+    {
+        CoordinateMappingSettings settings;
+        lock (_mappingGate) settings = _mappingSettings;
+        var monitorIndex = session.MonitorIndex;
+        var monitorBounds = MouseInputController.GetMonitorBounds(monitorIndex);
+        var activeRegion = settings.MonitorRegion.ResolveWithin(monitorBounds);
+        return ControlProtocolV1.EncodeDisplayMappingState(new DisplayMappingStateMessage(
+            session.SessionId,
+            monitorIndex,
+            settings,
+            activeRegion.Width,
+            activeRegion.Height));
+    }
+
+    private void PushDisplayMappingToActiveSession()
+    {
+        var session = _sessions.GetCurrent();
+        if (session is null || !session.SupportsMappingState) return;
+        var frame = BuildDisplayMappingFrame(session);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await session.TrySendControlAsync(frame, _shutdown.Token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!_shutdown.IsCancellationRequested)
+            {
+                Console.Error.WriteLine($"MAPPING PUSH ERROR {exception.GetType().Name}: {exception.Message}");
+            }
+        });
     }
 
     private void SetSession(ref long target, ulong sessionId) =>
@@ -108,7 +337,9 @@ public sealed class DeskInkHost : IAsyncDisposable
     {
         Interlocked.Increment(ref _statusFrames);
         Interlocked.Add(ref _statusSamples, samples);
-        Interlocked.Exchange(ref _lastInputTimestamp, Stopwatch.GetTimestamp());
+        var now = Stopwatch.GetTimestamp();
+        Interlocked.Exchange(ref _lastInputTimestamp, now);
+        if (transport == "LAN") Interlocked.Exchange(ref _lastLanActivityTimestamp, now);
         Volatile.Write(
             ref _statusTransport,
             (int)(transport == "USB" ? HostTransportKind.UsbAdb : HostTransportKind.Lan));
@@ -154,6 +385,8 @@ public sealed class DeskInkHost : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         _shutdown.Cancel();
+        CancelTrackedConnection(_usbConnectionGate, ref _activeUsbControlCts);
+        CancelTrackedConnection(_lanConnectionGate, ref _activeLanControlCts);
         _controlListener.Stop();
         _inputListener.Stop();
         _lanControlListener?.Stop();
@@ -169,8 +402,24 @@ public sealed class DeskInkHost : IAsyncDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            var client = await _controlListener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-            _ = HandleControlClientAsync(client, cancellationToken);
+            try
+            {
+                var client = await _controlListener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                _ = HandleControlClientAsync(client, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException exception)
+            {
+                Console.Error.WriteLine($"CONTROL ACCEPT ERROR {exception.SocketErrorCode}: {exception.Message}");
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -178,8 +427,24 @@ public sealed class DeskInkHost : IAsyncDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            var client = await _inputListener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-            _ = HandleInputClientAsync(client, cancellationToken);
+            try
+            {
+                var client = await _inputListener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                _ = HandleInputClientAsync(client, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException exception)
+            {
+                Console.Error.WriteLine($"INPUT ACCEPT ERROR {exception.SocketErrorCode}: {exception.Message}");
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -187,72 +452,143 @@ public sealed class DeskInkHost : IAsyncDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            var client = await _lanControlListener!.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-            _ = HandleLanControlClientAsync(client, cancellationToken);
+            try
+            {
+                var client = await _lanControlListener!.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                _ = HandleLanControlClientAsync(client, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException exception)
+            {
+                Console.Error.WriteLine($"LAN ACCEPT ERROR {exception.SocketErrorCode}: {exception.Message}");
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
     private async Task HandleLanControlClientAsync(TcpClient client, CancellationToken cancellationToken)
     {
         using var ownedClient = client;
-        if (!await _lanPairingGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+        var remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+        var acquired = await _lanPairingGate.WaitAsync(0, cancellationToken).ConfigureAwait(false);
+        if (!acquired)
         {
-            Console.Error.WriteLine("LAN PAIR REJECTED: another pairing/control connection is active");
-            return;
+            var canSupersede = false;
+            lock (_lanConnectionGate)
+            {
+                var lastActivity = Interlocked.Read(ref _lastLanActivityTimestamp);
+                var stale = lastActivity == 0 ||
+                    Stopwatch.GetElapsedTime(lastActivity).TotalSeconds >= LanStaleSessionSeconds;
+                var samePeer = remoteAddress is not null &&
+                    _activeLanPeerAddress is not null &&
+                    remoteAddress.Equals(_activeLanPeerAddress);
+                if (_activeLanControlCts is not null && (samePeer || stale))
+                {
+                    canSupersede = true;
+                    try { _activeLanControlCts.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            }
+
+            var waitTimeoutMs = canSupersede ? 2_500 : 500;
+            acquired = await _lanPairingGate.WaitAsync(waitTimeoutMs, cancellationToken).ConfigureAwait(false);
+            if (!acquired)
+            {
+                Console.Error.WriteLine("LAN PAIR REJECTED: another pairing/control connection is active");
+                return;
+            }
+        }
+
+        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lock (_lanConnectionGate)
+        {
+            _activeLanControlCts = sessionCts;
+            _activeLanPeerAddress = remoteAddress;
+            Interlocked.Exchange(ref _lastLanActivityTimestamp, Stopwatch.GetTimestamp());
         }
 
         HostSession? session = null;
+        using var writeGate = new SemaphoreSlim(1, 1);
         try
         {
             client.NoDelay = true;
+            ConfigureKeepAlive(client.Client);
             using var tls = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
-            await tls.AuthenticateAsServerAsync(
-                new SslServerAuthenticationOptions
+
+            using (var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token))
+            {
+                handshakeTimeout.CancelAfter(LanHandshakeTimeoutMs);
+                await tls.AuthenticateAsServerAsync(
+                    new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _lanIdentity!.Certificate,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    },
+                    handshakeTimeout.Token).ConfigureAwait(false);
+
+                var fingerprint = Convert.FromHexString(_lanIdentity.CertificateFingerprint);
+                await FramedStream.WriteAsync(
+                    tls,
+                    ControlProtocolV1.EncodeLanPairChallenge(fingerprint),
+                    handshakeTimeout.Token).ConfigureAwait(false);
+                var confirmFrame = await FramedStream.ReadAsync(
+                    tls,
+                    DeskInkConstants.MaximumControlFrameBytes,
+                    handshakeTimeout.Token).ConfigureAwait(false)
+                    ?? throw new EndOfStreamException("LAN pairing ended before confirmation");
+                var confirmedFingerprint = ControlProtocolV1.DecodeLanPairConfirm(confirmFrame);
+                if (!CryptographicOperations.FixedTimeEquals(fingerprint, confirmedFingerprint))
+                    throw new ProtocolException("LAN certificate confirmation mismatch");
+
+                var secret = _lanIdentity.CreateSessionSecret();
+                var currentMonitor = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+                session = _sessions.CreateLan(secret, currentMonitor, _initialOutputMode);
+                session.AttachControlWriter(async (payload, token) =>
                 {
-                    ServerCertificate = _lanIdentity!.Certificate,
-                    ClientCertificateRequired = false,
-                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                },
-                cancellationToken).ConfigureAwait(false);
+                    await writeGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        await FramedStream.WriteAsync(tls, payload, token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        writeGate.Release();
+                    }
+                });
+                SetSession(ref _lanControlSession, session.SessionId);
+                Volatile.Write(ref _statusTransport, (int)HostTransportKind.Lan);
+                var ack = ControlProtocolV1.EncodeLanPairAck(new LanPairAckMessage(
+                    session.SessionId,
+                    secret,
+                    _monitorCount,
+                    currentMonitor,
+                    DeskInkConstants.LanInputPort));
+                await session.TrySendControlAsync(ack, handshakeTimeout.Token).ConfigureAwait(false);
+            }
 
-            var fingerprint = Convert.FromHexString(_lanIdentity.CertificateFingerprint);
-            await FramedStream.WriteAsync(
-                tls,
-                ControlProtocolV1.EncodeLanPairChallenge(fingerprint),
-                cancellationToken).ConfigureAwait(false);
-            var confirmFrame = await FramedStream.ReadAsync(
-                tls,
-                DeskInkConstants.MaximumControlFrameBytes,
-                cancellationToken).ConfigureAwait(false)
-                ?? throw new EndOfStreamException("LAN pairing ended before confirmation");
-            var confirmedFingerprint = ControlProtocolV1.DecodeLanPairConfirm(confirmFrame);
-            if (!CryptographicOperations.FixedTimeEquals(fingerprint, confirmedFingerprint))
-                throw new ProtocolException("LAN certificate confirmation mismatch");
-
-            var secret = _lanIdentity.CreateSessionSecret();
-            session = _sessions.CreateLan(secret, _initialMonitorIndex, _initialOutputMode);
-            SetSession(ref _lanControlSession, session.SessionId);
-            Volatile.Write(ref _statusTransport, (int)HostTransportKind.Lan);
-            var ack = ControlProtocolV1.EncodeLanPairAck(new LanPairAckMessage(
-                session.SessionId,
-                secret,
-                _monitorCount,
-                _initialMonitorIndex,
-                DeskInkConstants.LanInputPort));
-            await FramedStream.WriteAsync(tls, ack, cancellationToken).ConfigureAwait(false);
             Console.WriteLine(
                 $"LAN CONTROL READY session={session.SessionId:X16} peer={client.Client.RemoteEndPoint}");
 
             while (await FramedStream.ReadAsync(
                 tls,
                 DeskInkConstants.MaximumControlFrameBytes,
-                cancellationToken).ConfigureAwait(false) is { } controlFrame)
+                sessionCts.Token).ConfigureAwait(false) is { } controlFrame)
             {
-                if (ApplyControlFrame(session, controlFrame) is { } response)
-                    await FramedStream.WriteAsync(tls, response, cancellationToken).ConfigureAwait(false);
+                Interlocked.Exchange(ref _lastLanActivityTimestamp, Stopwatch.GetTimestamp());
+                var outcome = ApplyControlFrame(session, controlFrame);
+                if (outcome.CloseConnection) break;
+                if (outcome.Response is { } response)
+                    await session.TrySendControlAsync(response, sessionCts.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception) when (sessionCts.IsCancellationRequested)
         {
         }
         catch (Exception exception)
@@ -261,8 +597,17 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
         finally
         {
+            lock (_lanConnectionGate)
+            {
+                if (ReferenceEquals(_activeLanControlCts, sessionCts))
+                {
+                    _activeLanControlCts = null;
+                    _activeLanPeerAddress = null;
+                }
+            }
             if (session is not null)
             {
+                session.DetachControlWriter();
                 _sessions.Remove(session.SessionId);
                 ClearSession(ref _lanControlSession, session.SessionId);
                 CryptographicOperations.ZeroMemory(session.LanSessionSecret!);
@@ -402,6 +747,12 @@ public sealed class DeskInkHost : IAsyncDisposable
             {
                 // Discovery is unauthenticated; silently ignore malformed broadcast traffic.
             }
+            catch (SocketException exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                Console.Error.WriteLine(
+                    $"LAN DISCOVERY SOCKET ERROR {exception.SocketErrorCode}: {exception.Message}; retrying");
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 break;
@@ -416,6 +767,9 @@ public sealed class DeskInkHost : IAsyncDisposable
     {
         using var ownedClient = client;
         client.NoDelay = true;
+        ConfigureKeepAlive(client.Client);
+        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var writeGate = new SemaphoreSlim(1, 1);
         HostSession? session = null;
         try
         {
@@ -423,10 +777,33 @@ public sealed class DeskInkHost : IAsyncDisposable
             var helloFrame = await FramedStream.ReadAsync(
                 stream,
                 DeskInkConstants.MaximumControlFrameBytes,
-                cancellationToken).ConfigureAwait(false)
+                sessionCts.Token).ConfigureAwait(false)
                 ?? throw new EndOfStreamException("Control connection ended before HELLO");
             var hello = ControlProtocolV1.DecodeHello(helloFrame);
-            session = _sessions.Create(hello.ClientNonce, _initialMonitorIndex, _initialOutputMode);
+
+            lock (_usbConnectionGate)
+            {
+                if (_activeUsbControlCts is not null && !ReferenceEquals(_activeUsbControlCts, sessionCts))
+                {
+                    try { _activeUsbControlCts.Cancel(); } catch (ObjectDisposedException) { }
+                }
+                _activeUsbControlCts = sessionCts;
+            }
+
+            var currentMonitor = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+            session = _sessions.Create(hello.ClientNonce, currentMonitor, _initialOutputMode);
+            session.AttachControlWriter(async (payload, token) =>
+            {
+                await writeGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    await FramedStream.WriteAsync(stream, payload, token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    writeGate.Release();
+                }
+            });
             SetSession(ref _usbControlSession, session.SessionId);
             Volatile.Write(ref _statusTransport, (int)HostTransportKind.UsbAdb);
             var ack = ControlProtocolV1.EncodeHelloAck(
@@ -434,20 +811,22 @@ public sealed class DeskInkHost : IAsyncDisposable
                     session.SessionId,
                     session.InputBindToken,
                     _monitorCount,
-                    _initialMonitorIndex));
-            await FramedStream.WriteAsync(stream, ack, cancellationToken).ConfigureAwait(false);
+                    currentMonitor));
+            await session.TrySendControlAsync(ack, sessionCts.Token).ConfigureAwait(false);
             Console.WriteLine($"CONTROL READY session={session.SessionId:X16}");
 
             while (await FramedStream.ReadAsync(
                 stream,
                 DeskInkConstants.MaximumControlFrameBytes,
-                cancellationToken).ConfigureAwait(false) is { } controlFrame)
+                sessionCts.Token).ConfigureAwait(false) is { } controlFrame)
             {
-                if (ApplyControlFrame(session, controlFrame) is { } response)
-                    await FramedStream.WriteAsync(stream, response, cancellationToken).ConfigureAwait(false);
+                var outcome = ApplyControlFrame(session, controlFrame);
+                if (outcome.CloseConnection) break;
+                if (outcome.Response is { } response)
+                    await session.TrySendControlAsync(response, sessionCts.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception) when (sessionCts.IsCancellationRequested)
         {
         }
         catch (Exception exception)
@@ -456,8 +835,13 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
         finally
         {
+            lock (_usbConnectionGate)
+            {
+                if (ReferenceEquals(_activeUsbControlCts, sessionCts)) _activeUsbControlCts = null;
+            }
             if (session is not null)
             {
+                session.DetachControlWriter();
                 _sessions.Remove(session.SessionId);
                 ClearSession(ref _usbControlSession, session.SessionId);
                 Console.WriteLine($"CONTROL CLOSED session={session.SessionId:X16}");
@@ -470,6 +854,7 @@ public sealed class DeskInkHost : IAsyncDisposable
         const int watchdogMilliseconds = 750;
         using var ownedClient = client;
         client.NoDelay = true;
+        ConfigureKeepAlive(client.Client);
         HostSession? session = null;
         var pipeline = new InputPipeline(this, "USB");
         var awaitingNeutral = false;
@@ -543,7 +928,7 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
     }
 
-    private byte[]? ApplyControlFrame(HostSession session, ReadOnlySpan<byte> controlFrame)
+    private ControlOutcome ApplyControlFrame(HostSession session, ReadOnlySpan<byte> controlFrame)
     {
         switch (ControlProtocolV1.PeekType(controlFrame))
         {
@@ -551,11 +936,16 @@ public sealed class DeskInkHost : IAsyncDisposable
                 var hostReceiveUs = MonotonicTimeUs();
                 var ping = ControlProtocolV1.DecodePing(controlFrame);
                 EnsureSession(ping.SessionId, session.SessionId);
-                return ControlProtocolV1.EncodePong(new PongMessage(
+                return ControlOutcome.Reply(ControlProtocolV1.EncodePong(new PongMessage(
                     session.SessionId,
                     ping.ClientTimeUs,
                     hostReceiveUs,
-                    MonotonicTimeUs()));
+                    MonotonicTimeUs())));
+            case ControlMessageType.Goodbye:
+                var goodbyeSession = ControlProtocolV1.DecodeGoodbye(controlFrame);
+                EnsureSession(goodbyeSession, session.SessionId);
+                Console.WriteLine($"GOODBYE session={session.SessionId:X16}");
+                return ControlOutcome.Close();
             case ControlMessageType.SetClockSync:
                 var clock = ControlProtocolV1.DecodeSetClockSync(controlFrame);
                 EnsureSession(clock.SessionId, session.SessionId);
@@ -573,11 +963,16 @@ public sealed class DeskInkHost : IAsyncDisposable
             case ControlMessageType.SetMonitor:
                 var monitor = ControlProtocolV1.DecodeSetMonitor(controlFrame);
                 EnsureSession(monitor.SessionId, session.SessionId);
-                if (monitor.MonitorIndex >= _monitorCount)
+                var currentMonitorCount = Math.Max(1, MouseInputController.DescribeMonitors().Count);
+                if (monitor.MonitorIndex >= currentMonitorCount)
                     throw new ProtocolException($"Monitor index {monitor.MonitorIndex} is unavailable");
                 session.MonitorIndex = monitor.MonitorIndex;
                 Volatile.Write(ref _statusMonitorIndex, monitor.MonitorIndex);
                 Console.WriteLine($"MONITOR REQUEST session={session.SessionId:X16} index={monitor.MonitorIndex}");
+                if (session.SupportsMappingState)
+                {
+                    return ControlOutcome.Reply(BuildDisplayMappingFrame(session));
+                }
                 break;
             case ControlMessageType.SetOverlayTool:
                 var tool = ControlProtocolV1.DecodeSetOverlayTool(controlFrame);
@@ -609,7 +1004,10 @@ public sealed class DeskInkHost : IAsyncDisposable
                 if ((output.Mode == DeskInkOutputMode.Mouse && _mouseInput is null) ||
                     (output.Mode == DeskInkOutputMode.SyntheticPen && _penInput is null) ||
                     (output.Mode == DeskInkOutputMode.Overlay && _overlay is null))
+                {
+                    Volatile.Write(ref _lastError, $"Saída {output.Mode} não está disponível neste host.");
                     throw new ProtocolException($"Output {output.Mode} is unavailable");
+                }
                 session.OutputMode = output.Mode;
                 Volatile.Write(ref _statusOutputMode, (int)output.Mode);
                 break;
@@ -630,10 +1028,105 @@ public sealed class DeskInkHost : IAsyncDisposable
                         $"native={exception.NativeErrorCode}: {exception.Message}");
                 }
                 break;
+            case ControlMessageType.SetSurfaceMetrics:
+                var surface = ControlProtocolV1.DecodeSetSurfaceMetrics(controlFrame);
+                EnsureSession(surface.SessionId, session.SessionId);
+                session.SupportsMappingState = true;
+                var newSurface = new SurfaceSize(surface.WidthPx, surface.HeightPx);
+                CoordinateMappingSettings currentSettings;
+                lock (_mappingGate)
+                {
+                    _tabletSurface = newSurface;
+                    currentSettings = _mappingSettings;
+                }
+                ApplyMappingToControllers(currentSettings, newSurface);
+                Console.WriteLine(
+                    $"SURFACE METRICS session={session.SessionId:X16} size={newSurface.Width}x{newSurface.Height}");
+                return ControlOutcome.Reply(BuildDisplayMappingFrame(session));
+            case ControlMessageType.SetMappingConfig:
+                var mappingConfig = ControlProtocolV1.DecodeSetMappingConfig(controlFrame);
+                EnsureSession(mappingConfig.SessionId, session.SessionId);
+                session.SupportsMappingState = true;
+                UpdateMappingSettings(mappingConfig.Settings, pushToClient: false);
+                Console.WriteLine(
+                    $"MAPPING CONFIG session={session.SessionId:X16} mode={mappingConfig.Settings.AspectMode} " +
+                    $"align={mappingConfig.Settings.Alignment} region={mappingConfig.Settings.MonitorRegion}");
+                return ControlOutcome.Reply(BuildDisplayMappingFrame(session));
             default:
                 throw new ProtocolException("Unsupported control message");
         }
-        return null;
+        return ControlOutcome.None;
+    }
+
+    private static UdpClient CreateUdpListener(int port)
+    {
+        var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                udp.Client.IOControl((IOControlCode)SioUdpConnReset, [0], null);
+            }
+            catch (SocketException)
+            {
+            }
+            catch (PlatformNotSupportedException)
+            {
+            }
+        }
+        return udp;
+    }
+
+    private static void ConfigureKeepAlive(Socket socket)
+    {
+        try
+        {
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 4);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 1);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch (SocketException)
+        {
+        }
+        catch (PlatformNotSupportedException)
+        {
+        }
+    }
+
+    private static void CancelTrackedConnection(object gate, ref CancellationTokenSource? target)
+    {
+        lock (gate)
+        {
+            if (target is null) return;
+            try { target.Cancel(); } catch (ObjectDisposedException) { }
+            target = null;
+        }
+    }
+
+    private static IReadOnlyList<string> DiscoverLocalIpv4Addresses()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic =>
+                    nic.OperationalStatus == OperationalStatus.Up &&
+                    nic.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                    nic.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
+                .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+                .Select(info => info.Address)
+                .Where(address =>
+                    address.AddressFamily == AddressFamily.InterNetwork &&
+                    !IPAddress.IsLoopback(address) &&
+                    !address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                .Select(address => address.ToString())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private static string FormatRange(int? minimum, int? maximum) =>
@@ -649,6 +1142,13 @@ public sealed class DeskInkHost : IAsyncDisposable
 
     private static long ElapsedMicroseconds(long startedTimestamp) =>
         (long)((Stopwatch.GetTimestamp() - startedTimestamp) * (1_000_000d / Stopwatch.Frequency));
+
+    private readonly record struct ControlOutcome(byte[]? Response, bool CloseConnection)
+    {
+        public static readonly ControlOutcome None = new(null, false);
+        public static ControlOutcome Reply(byte[] payload) => new(payload, false);
+        public static ControlOutcome Close() => new(null, true);
+    }
 
     private sealed class InputPipeline
     {
@@ -687,7 +1187,7 @@ public sealed class DeskInkHost : IAsyncDisposable
             _mouseTranslator = host._mouseInput is null ? null : new MouseInputTranslator();
             _penTranslator = host._penInput is null ? null : new PenInputTranslator();
             _overlayTranslator = host._overlay is null ? null : new OverlayInputTranslator();
-            _appliedMonitorIndex = host._initialMonitorIndex;
+            _appliedMonitorIndex = checked((byte)Volatile.Read(ref host._statusMonitorIndex));
             _appliedOutputMode = host._initialOutputMode;
             _lastCpuTime = _process.TotalProcessorTime;
         }
@@ -740,9 +1240,7 @@ public sealed class DeskInkHost : IAsyncDisposable
             if (session.MonitorIndex != _appliedMonitorIndex)
             {
                 ReleaseOutputs();
-                _host._mouseInput?.SetMonitor(session.MonitorIndex);
-                _host._penInput?.SetMonitor(session.MonitorIndex);
-                _host._overlay?.SetMonitor(session.MonitorIndex);
+                _host.ApplyMonitorToControllers(session.MonitorIndex);
                 _appliedMonitorIndex = session.MonitorIndex;
                 Console.WriteLine($"MONITOR ACTIVE session={session.SessionId:X16} index={_appliedMonitorIndex}");
             }
@@ -855,7 +1353,14 @@ public sealed class DeskInkHost : IAsyncDisposable
             {
                 Console.Error.WriteLine($"PEN RELEASE ERROR {exception.GetType().Name}: {exception.Message}");
             }
-            if (_overlayTranslator is not null) _overlayTranslator.ReleaseAll(_host._overlay!.Apply);
+            try
+            {
+                if (_overlayTranslator is not null) _overlayTranslator.ReleaseAll(_host._overlay!.Apply);
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine($"OVERLAY RELEASE ERROR {exception.GetType().Name}: {exception.Message}");
+            }
         }
 
         private static void UpdateRange(
@@ -881,14 +1386,21 @@ public sealed class DeskInkHost : IAsyncDisposable
         private int _overlayTool;
         private int _overlayMode = (int)OverlayMode.ClickThrough;
         private int _outputMode;
+        private int _supportsMappingState;
         private long _clockOffsetUs;
         private long _clockUncertaintyUs;
         private int _clockSynchronized;
+        private Func<byte[], CancellationToken, Task>? _controlWriter;
 
         public ulong SessionId { get; } = sessionId;
         public ulong ClientNonce { get; } = clientNonce;
         public byte[] InputBindToken { get; } = inputBindToken;
         public byte[]? LanSessionSecret { get; private set; }
+        public bool SupportsMappingState
+        {
+            get => Volatile.Read(ref _supportsMappingState) != 0;
+            set => Volatile.Write(ref _supportsMappingState, value ? 1 : 0);
+        }
         public MouseMode MouseMode
         {
             get => (MouseMode)Volatile.Read(ref _mouseMode);
@@ -918,12 +1430,23 @@ public sealed class DeskInkHost : IAsyncDisposable
         public void SetInitialMonitor(byte monitorIndex) => _monitorIndex = monitorIndex;
         public void SetInitialOutput(DeskInkOutputMode outputMode) => _outputMode = (int)outputMode;
         public void SetLanSessionSecret(byte[] sessionSecret) => LanSessionSecret = sessionSecret;
+        public void AttachControlWriter(Func<byte[], CancellationToken, Task> writer) =>
+            Volatile.Write(ref _controlWriter, writer);
+        public void DetachControlWriter() => Volatile.Write(ref _controlWriter, null);
+
+        public Task TrySendControlAsync(byte[] frame, CancellationToken cancellationToken)
+        {
+            var writer = Volatile.Read(ref _controlWriter);
+            return writer is null ? Task.CompletedTask : writer(frame, cancellationToken);
+        }
+
         public void SetClockSync(long hostMinusClientUs, uint uncertaintyUs)
         {
             Interlocked.Exchange(ref _clockOffsetUs, hostMinusClientUs);
             Interlocked.Exchange(ref _clockUncertaintyUs, uncertaintyUs);
             Volatile.Write(ref _clockSynchronized, 1);
         }
+
         public bool TryGetClockSync(out long hostMinusClientUs, out long uncertaintyUs)
         {
             if (Volatile.Read(ref _clockSynchronized) == 0)
@@ -986,6 +1509,11 @@ public sealed class DeskInkHost : IAsyncDisposable
             var session = Create(0, monitorIndex, outputMode);
             session.SetLanSessionSecret(sessionSecret);
             return session;
+        }
+
+        public HostSession? GetCurrent()
+        {
+            lock (_gate) return _current;
         }
 
         public HostSession? GetCurrentLan()

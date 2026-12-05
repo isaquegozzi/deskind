@@ -1,0 +1,239 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versão semântica sem prefixo v (ex.: 1.0.0)'
+        required: true
+        default: '1.0.0'
+        type: string
+      publish_release:
+        description: 'Publicar GitHub Release (desmarque para dry-run apenas com artefatos do workflow)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            $version = $tag -replace '^v', ''
+            $shouldPublish = 'true'
+          } else {
+            $version = '${{ inputs.version }}'.Trim() -replace '^v', ''
+            $tag = "v$version"
+            $shouldPublish = '${{ inputs.publish_release }}'.ToLowerInvariant()
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Versão inválida: '$version'. Use semver (ex.: 1.0.0)."
+          }
+          Write-Host "Release tag:     $tag"
+          Write-Host "Release version: $version"
+          Write-Host "Publish release: $shouldPublish"
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PUBLISH_RELEASE=$shouldPublish" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-win-${{ hashFiles('apps/android/gradle/wrapper/gradle-wrapper.properties', 'apps/android/**/*.gradle.kts') }}
+          restore-keys: |
+            gradle-win-
+
+      - name: Setup Android SDK 36
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = $env:ANDROID_HOME
+          if ([string]::IsNullOrWhiteSpace($sdkRoot)) { $sdkRoot = $env:ANDROID_SDK_ROOT }
+          if ([string]::IsNullOrWhiteSpace($sdkRoot) -or -not (Test-Path -LiteralPath $sdkRoot)) {
+            $sdkRoot = 'C:\Android\android-sdk'
+          }
+          $sdkManager = Get-ChildItem -Path (Join-Path $sdkRoot 'cmdline-tools') -Recurse -Filter 'sdkmanager.bat' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkManager) {
+            throw "sdkmanager.bat não encontrado em $sdkRoot\cmdline-tools"
+          }
+          "ANDROID_HOME=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ANDROID_SDK_ROOT=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (1..40 | ForEach-Object { 'y' }) | & $sdkManager "--sdk_root=$sdkRoot" --licenses | Out-Null
+          & $sdkManager "--sdk_root=$sdkRoot" 'platforms;android-36' 'build-tools;36.0.0'
+          if ($LASTEXITCODE -ne 0) {
+            throw "sdkmanager falhou com código $LASTEXITCODE"
+          }
+
+      - name: Run full test gate before packaging
+        shell: pwsh
+        run: ./scripts/test-all.ps1
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          if (-not $candidates) {
+            Write-Host 'Instalando Inno Setup 6 via Chocolatey...'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Falha ao instalar Inno Setup 6.' }
+          } else {
+            Write-Host "Inno Setup encontrado: $($candidates[0])"
+          }
+
+      - name: Configure optional Android release keystore
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_KEYSTORE_BASE64)) {
+            $keystorePath = Join-Path $env:RUNNER_TEMP 'deskink-release.jks'
+            [IO.File]::WriteAllBytes($keystorePath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+            "DESKINK_KEYSTORE_PATH=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "DESKINK_KEYSTORE_PASSWORD=$env:ANDROID_KEYSTORE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "DESKINK_KEY_ALIAS=$env:ANDROID_KEY_ALIAS" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "DESKINK_KEY_PASSWORD=$env:ANDROID_KEY_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "APK_SIGNING_MODE=release-keystore" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host 'Keystore de release Android configurada.'
+          } else {
+            "APK_SIGNING_MODE=sideload-debug-key" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host 'Secrets de assinatura Android ausentes; gerando APK assinado para sideload.'
+          }
+
+      - name: Package Windows installer, portable ZIP, Android APK, and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/package-mvp.ps1 -Version $env:RELEASE_VERSION -Force
+          $expected = @(
+            "artifacts/DeskInk-Setup-$($env:RELEASE_VERSION)-win-x64.exe",
+            "artifacts/DeskInk-$($env:RELEASE_VERSION)-win-x64.zip",
+            "artifacts/DeskInk-Android-$($env:RELEASE_VERSION).apk",
+            "artifacts/SHA256SUMS.txt"
+          )
+          foreach ($file in $expected) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              throw "Artefato esperado ausente: $file"
+            }
+          }
+          Write-Host '=== SHA256SUMS.txt ==='
+          Get-Content -LiteralPath 'artifacts/SHA256SUMS.txt'
+
+      - name: Cleanup temporary Android keystore
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:DESKINK_KEYSTORE_PATH) -and (Test-Path -LiteralPath $env:DESKINK_KEYSTORE_PATH)) {
+            Remove-Item -LiteralPath $env:DESKINK_KEYSTORE_PATH -Force
+          }
+
+      - name: Upload release artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskInk-${{ env.RELEASE_VERSION }}-artifacts
+          retention-days: 14
+          path: |
+            artifacts/DeskInk-Setup-${{ env.RELEASE_VERSION }}-win-x64.exe
+            artifacts/DeskInk-${{ env.RELEASE_VERSION }}-win-x64.zip
+            artifacts/DeskInk-Android-${{ env.RELEASE_VERSION }}.apk
+            artifacts/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH_RELEASE == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $checksums = (Get-Content -LiteralPath 'artifacts/SHA256SUMS.txt' -Raw).Trim()
+          $signingNote = if ($env:APK_SIGNING_MODE -eq 'release-keystore') {
+            'Assinado com chave dedicada de release.'
+          } else {
+            'APK pronto para instalação direta (*sideload*) no tablet Android.'
+          }
+
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          @"
+          ## DeskInk $tag
+
+          Transforme seu tablet Android com caneta em uma mesa digital de baixa latência para Windows via **USB/ADB** ou **LAN autenticada** (TLS + HMAC-SHA-256).
+
+          ### Downloads
+
+          - **Windows (Instalador recomendado):** ``DeskInk-Setup-$ver-win-x64.exe`` *(não exige privilégios de administrador)*
+          - **Windows (Portátil sem instalação):** ``DeskInk-$ver-win-x64.zip`` *(extraia e abra ``DeskInk.exe``)*
+          - **Android (Tablet com caneta, Android 8.0+):** ``DeskInk-Android-$ver.apk`` *($signingNote)*
+          - **Verificação de integridade:** ``SHA256SUMS.txt``
+
+          ### Novidades desta versão
+
+          - **Preservação de proporção (*aspect ratio*):** escolha entre *Preencher*, *Preservar proporção (barras no tablet com guia visual)* ou *Preservar proporção (letterbox/pillarbox no monitor)* com alinhamento configurável (*Centro*, *Início* ou *Fim*).
+          - **Região ativa do monitor:** limite a área desenhável ao monitor inteiro, metade esquerda, metade direita, centro 80% ou região personalizada em percentual (`X%`, `Y%`, `L%`, `A%`), sincronizada entre Cursor, Caneta Windows e Overlay.
+          - **Reconexão estável USB/LAN:** heartbeat periódico, detecção imediata de queda, reconexão automática com backoff exponencial no Android e botão **Preparar USB** + **Código LAN** visíveis direto na interface do Windows.
+
+          ### Checksums (SHA-256)
+
+          ``````text
+          $checksums
+          ``````
+          "@ | Set-Content -LiteralPath $notesPath -Encoding utf8
+
+          $assets = @(
+            "artifacts/DeskInk-Setup-$ver-win-x64.exe",
+            "artifacts/DeskInk-$ver-win-x64.zip",
+            "artifacts/DeskInk-Android-$ver.apk",
+            "artifacts/SHA256SUMS.txt"
+          )
+
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Falha ao atualizar artefatos da release.' }
+            gh release edit $tag --title "DeskInk $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { throw 'Falha ao atualizar notas da release.' }
+          } else {
+            gh release create $tag @assets --title "DeskInk $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { throw 'Falha ao criar GitHub Release.' }
+          }

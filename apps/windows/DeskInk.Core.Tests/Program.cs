@@ -28,6 +28,8 @@ Run("synthetic pen translation", TestSyntheticPenTranslation);
 Run("overlay stroke model", TestOverlayStrokeModel);
 Run("overlay input translation", TestOverlayInputTranslation);
 Run("desktop coordinate mapping", TestDesktopCoordinateMapping);
+Run("aspect ratio and active region mapping", TestAspectRatioAndActiveRegionMapping);
+Run("v1.0 control protocol extensions", TestV1ControlProtocolExtensions);
 Run("100k synthetic samples", TestSyntheticLoad);
 
 if (failures.Count != 0)
@@ -619,6 +621,146 @@ void TestDesktopCoordinateMapping()
         "Synthetic pointer pixel mapping missed monitor edge");
     Check(leftMonitor.MapToVirtualPixel(0, 0) == new AbsolutePoint(0, 0),
         "Synthetic pointer coordinates were not relative to virtual-screen origin");
+}
+
+void TestAspectRatioAndActiveRegionMapping()
+{
+    var monitor16x9 = new DesktopRectangle(0, 0, 1920, 1080);
+    var virtualDesktop = monitor16x9;
+    var tablet16x10 = new SurfaceSize(2560, 1600);
+
+    // FitMonitor pillarbox: 16:10 tablet inside 16:9 monitor -> 1728x1080
+    var pillarCenter = new DesktopCoordinateMapper(
+        monitor16x9,
+        virtualDesktop,
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.Center, MonitorRegion.Full),
+        tablet16x10);
+    Check(pillarCenter.EffectiveDestination == new DesktopRectangle(96, 0, 1728, 1080),
+        $"Expected centered pillarbox 1728x1080 at x=96, got {pillarCenter.EffectiveDestination}");
+    Check(pillarCenter.MapToPixel(0, 0) == new AbsolutePoint(96, 0), "Pillarbox left edge mismatch");
+    Check(pillarCenter.MapToPixel(ushort.MaxValue, ushort.MaxValue) == new AbsolutePoint(1823, 1079),
+        "Pillarbox right/bottom edge mismatch");
+
+    var pillarStart = new DesktopCoordinateMapper(
+        monitor16x9,
+        virtualDesktop,
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.Start, MonitorRegion.Full),
+        tablet16x10);
+    Check(pillarStart.EffectiveDestination == new DesktopRectangle(0, 0, 1728, 1080),
+        $"Expected start-aligned pillarbox, got {pillarStart.EffectiveDestination}");
+
+    var pillarEnd = new DesktopCoordinateMapper(
+        monitor16x9,
+        virtualDesktop,
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.End, MonitorRegion.Full),
+        tablet16x10);
+    Check(pillarEnd.EffectiveDestination == new DesktopRectangle(192, 0, 1728, 1080),
+        $"Expected end-aligned pillarbox, got {pillarEnd.EffectiveDestination}");
+
+    // FitMonitor letterbox: 16:10 tablet inside vertical 9:16 monitor -> 1080x675
+    var verticalMonitor = new DesktopRectangle(1920, 0, 1080, 1920);
+    var letterboxCenter = new DesktopCoordinateMapper(
+        verticalMonitor,
+        new DesktopRectangle(0, 0, 3000, 1920),
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.Center, MonitorRegion.Full),
+        tablet16x10);
+    Check(letterboxCenter.EffectiveDestination == new DesktopRectangle(1920, 622, 1080, 675),
+        $"Expected centered letterbox on vertical monitor, got {letterboxCenter.EffectiveDestination}");
+
+    // Active monitor region combined with FitMonitor: LeftHalf (960x1080) + 16:10 tablet -> 960x600 centered at y=240
+    var leftHalfFitted = new DesktopCoordinateMapper(
+        monitor16x9,
+        virtualDesktop,
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.Center, MonitorRegion.LeftHalf),
+        tablet16x10);
+    Check(leftHalfFitted.ActiveMonitorRegion == new DesktopRectangle(0, 0, 960, 1080),
+        $"LeftHalf active region mismatch: {leftHalfFitted.ActiveMonitorRegion}");
+    Check(leftHalfFitted.EffectiveDestination == new DesktopRectangle(0, 240, 960, 600),
+        $"LeftHalf FitMonitor destination mismatch: {leftHalfFitted.EffectiveDestination}");
+
+    // FitTablet keeps 100% of active monitor region reachable on Windows, shrinks tablet active box
+    var fitTabletMapper = new DesktopCoordinateMapper(
+        monitor16x9,
+        virtualDesktop,
+        new CoordinateMappingSettings(AspectRatioMode.FitTablet, AspectAlignment.Center, MonitorRegion.RightHalf),
+        tablet16x10);
+    Check(fitTabletMapper.EffectiveDestination == new DesktopRectangle(960, 0, 960, 1080),
+        $"FitTablet must cover full active monitor region, got {fitTabletMapper.EffectiveDestination}");
+
+    var tabletAreaLetterbox = CoordinateMappingMath.ResolveTabletActiveArea(
+        monitor16x9,
+        AspectRatioMode.FitTablet,
+        AspectAlignment.Center,
+        tablet16x10);
+    Check(Math.Abs(tabletAreaLetterbox.Left) < 1e-6 &&
+        Math.Abs(tabletAreaLetterbox.Width - 1.0) < 1e-6 &&
+        Math.Abs(tabletAreaLetterbox.Height - 0.9) < 1e-6 &&
+        Math.Abs(tabletAreaLetterbox.Top - 0.05) < 1e-6,
+        $"Expected centered 0.9-height tablet letterbox, got {tabletAreaLetterbox}");
+
+    var tabletAreaPillarbox = CoordinateMappingMath.ResolveTabletActiveArea(
+        new DesktopRectangle(0, 0, 1600, 1200),
+        AspectRatioMode.FitTablet,
+        AspectAlignment.End,
+        tablet16x10);
+    Check(Math.Abs(tabletAreaPillarbox.Height - 1.0) < 1e-6 &&
+        Math.Abs(tabletAreaPillarbox.Width - (5.0 / 6.0)) < 1e-6 &&
+        Math.Abs(tabletAreaPillarbox.Left - (1.0 / 6.0)) < 1e-6,
+        $"Expected end-aligned 4:3 tablet pillarbox, got {tabletAreaPillarbox}");
+
+    // Overlay monitor-normalized coordinate mapping
+    var stretchMapper = new DesktopCoordinateMapper(monitor16x9, virtualDesktop);
+    Check(stretchMapper.MapToMonitorNormalized(12345, 54321) == new AbsolutePoint(12345, 54321),
+        "Stretch full-monitor MapToMonitorNormalized must be exact identity");
+    var rightHalfStart = fitTabletMapper.MapToMonitorNormalized(0, 0);
+    var rightHalfEnd = fitTabletMapper.MapToMonitorNormalized(ushort.MaxValue, ushort.MaxValue);
+    Check(rightHalfStart.X is >= 32770 and <= 32795 && rightHalfStart.Y == 0,
+        $"RightHalf start monitor-normalized mismatch: {rightHalfStart}");
+    Check(rightHalfEnd.X == ushort.MaxValue && rightHalfEnd.Y == ushort.MaxValue,
+        $"RightHalf end monitor-normalized mismatch: {rightHalfEnd}");
+
+    // MonitorRegion validation
+    var custom = MonitorRegion.FromPercentages(10, 15, 70, 65);
+    Check(custom == new MonitorRegion(1000, 1500, 7000, 6500), $"Custom percentage region mismatch: {custom}");
+    Check(!new MonitorRegion(6000, 0, 5000, 10000).IsValid, "Overflowing region must be invalid");
+    Check(!new MonitorRegion(0, 0, 400, 10000).IsValid, "Region smaller than 5% must be invalid");
+}
+
+void TestV1ControlProtocolExtensions()
+{
+    const ulong sessionId = 0x1122334455667788;
+
+    var goodbye = ControlProtocolV1.EncodeGoodbye(sessionId);
+    Check(ControlProtocolV1.PeekType(goodbye) == ControlMessageType.Goodbye, "GOODBYE type mismatch");
+    Check(ControlProtocolV1.DecodeGoodbye(goodbye) == sessionId, "GOODBYE session mismatch");
+    ExpectProtocolError(() => ControlProtocolV1.EncodeGoodbye(0), "Zero session GOODBYE accepted");
+
+    var metrics = ControlProtocolV1.EncodeSetSurfaceMetrics(new SetSurfaceMetricsMessage(sessionId, 2560, 1600));
+    var decodedMetrics = ControlProtocolV1.DecodeSetSurfaceMetrics(metrics);
+    Check(decodedMetrics == new SetSurfaceMetricsMessage(sessionId, 2560, 1600), "SET_SURFACE_METRICS mismatch");
+    ExpectProtocolError(
+        () => ControlProtocolV1.EncodeSetSurfaceMetrics(new SetSurfaceMetricsMessage(sessionId, 0, 1600)),
+        "Zero surface width accepted");
+
+    var settings = new CoordinateMappingSettings(
+        AspectRatioMode.FitTablet,
+        AspectAlignment.End,
+        MonitorRegion.FromPercentages(10, 5, 80, 90));
+    var config = ControlProtocolV1.EncodeSetMappingConfig(new SetMappingConfigMessage(sessionId, settings));
+    var decodedConfig = ControlProtocolV1.DecodeSetMappingConfig(config);
+    Check(decodedConfig == new SetMappingConfigMessage(sessionId, settings), "SET_MAPPING_CONFIG mismatch");
+
+    var state = new DisplayMappingStateMessage(sessionId, 1, settings, 1536, 972);
+    var encodedState = ControlProtocolV1.EncodeDisplayMappingState(state);
+    Check(ControlProtocolV1.PeekType(encodedState) == ControlMessageType.DisplayMappingState,
+        "DISPLAY_MAPPING_STATE type mismatch");
+    var decodedState = ControlProtocolV1.DecodeDisplayMappingState(encodedState);
+    Check(decodedState == state, "DISPLAY_MAPPING_STATE roundtrip mismatch");
+
+    var badReserved = encodedState.ToArray();
+    badReserved[ProtocolV1Codec.HeaderBytes + 3] = 1;
+    ExpectProtocolError(() => ControlProtocolV1.DecodeDisplayMappingState(badReserved),
+        "Non-zero reserved byte in DISPLAY_MAPPING_STATE accepted");
 }
 
 void TestSyntheticLoad()

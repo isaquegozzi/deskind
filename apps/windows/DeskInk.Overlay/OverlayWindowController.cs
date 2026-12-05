@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using DeskInk.Core.Input;
 using DeskInk.Core.Overlay;
 
 namespace DeskInk.Overlay;
@@ -17,14 +18,14 @@ public sealed class OverlayWindowController : IDisposable
     private string? _lastError;
     private bool _visible = true;
 
-    public OverlayWindowController(int monitorIndex)
+    public OverlayWindowController(int monitorIndex, CoordinateMappingSettings? initialMapping = null)
     {
         MonitorIndex = monitorIndex;
         MonitorCount = Screen.AllScreens.Length;
         _uiThread = new Thread(() =>
         {
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-            using var window = new OverlayWindow(monitorIndex);
+            using var window = new OverlayWindow(monitorIndex, initialMapping);
             _window = window;
             window.Shown += (_, _) => _ready.Set();
             Application.Run(window);
@@ -59,11 +60,14 @@ public sealed class OverlayWindowController : IDisposable
     public void Clear() => Post(window => window.ClearDocument());
     public void SetMonitor(int monitorIndex)
     {
-        if (monitorIndex < 0 || monitorIndex >= MonitorCount)
+        var count = Screen.AllScreens.Length;
+        if (monitorIndex < 0 || monitorIndex >= count)
             throw new ArgumentOutOfRangeException(nameof(monitorIndex));
         MonitorIndex = monitorIndex;
         Post(window => window.SetMonitor(monitorIndex));
     }
+    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface) =>
+        Post(window => window.SetMapping(settings, tabletSurface));
     public void SetClickThrough(bool clickThrough) => Post(window => window.SetClickThrough(clickThrough));
     public void SetOverlayVisible(bool visible)
     {

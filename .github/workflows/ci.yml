@@ -3,6 +3,7 @@ name: build-and-test
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   foundation:
@@ -19,12 +20,52 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - uses: android-actions/setup-android@v3
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-win-${{ hashFiles('apps/android/gradle/wrapper/gradle-wrapper.properties', 'apps/android/**/*.gradle.kts') }}
+          restore-keys: |
+            gradle-win-
 
-      - name: Install Android SDK packages
+      - name: Setup Android SDK 36
         shell: pwsh
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = $env:ANDROID_HOME
+          if ([string]::IsNullOrWhiteSpace($sdkRoot)) { $sdkRoot = $env:ANDROID_SDK_ROOT }
+          if ([string]::IsNullOrWhiteSpace($sdkRoot) -or -not (Test-Path -LiteralPath $sdkRoot)) {
+            $sdkRoot = 'C:\Android\android-sdk'
+          }
+          $sdkManager = Get-ChildItem -Path (Join-Path $sdkRoot 'cmdline-tools') -Recurse -Filter 'sdkmanager.bat' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkManager) {
+            throw "sdkmanager.bat não encontrado em $sdkRoot\cmdline-tools"
+          }
+          Write-Host "Using Android SDK: $sdkRoot"
+          Write-Host "Using sdkmanager:  $sdkManager"
+          "ANDROID_HOME=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ANDROID_SDK_ROOT=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (1..40 | ForEach-Object { 'y' }) | & $sdkManager "--sdk_root=$sdkRoot" --licenses | Out-Null
+          & $sdkManager "--sdk_root=$sdkRoot" 'platforms;android-36' 'build-tools;36.0.0'
+          if ($LASTEXITCODE -ne 0) {
+            throw "sdkmanager falhou com código $LASTEXITCODE"
+          }
 
-      - name: Build and test M0/M1
+      - name: Build and run Android + Windows + shared vector tests
         shell: pwsh
         run: ./scripts/test-all.ps1
+
+      - name: Upload test reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            apps/android/app/build/reports/tests/testDebugUnitTest
+            artifacts/test-logs

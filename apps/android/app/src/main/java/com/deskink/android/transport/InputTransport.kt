@@ -1,5 +1,7 @@
 package com.deskink.android.transport
 
+import com.deskink.android.input.DisplayMappingState
+
 enum class TransportState {
     DISCONNECTED,
     CONNECTING,
@@ -15,6 +17,11 @@ data class TransportMetrics(
     val clockUncertaintyUs: Long? = null,
 )
 
+interface TransportEventListener {
+    fun onDisplayMappingState(state: DisplayMappingState) = Unit
+    fun onConnectionLost(reason: String) = Unit
+}
+
 interface InputTransport {
     val state: TransportState
     val metrics: TransportMetrics
@@ -22,6 +29,9 @@ interface InputTransport {
     val sessionId: Long
     val monitorCount: Int
     val selectedMonitorIndex: Int
+    var eventListener: TransportEventListener?
+        get() = null
+        set(_) = Unit
 
     fun connect()
     fun disconnect()
