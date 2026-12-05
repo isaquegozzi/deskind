@@ -167,8 +167,6 @@ As portas são TCP 27185 para controle com TLS, UDP 27186 para input e UDP 27187
 | `docs/evidence/` | Catorze documentos datados, um por marco, com os resultados medidos |
 | `.github/workflows/ci.yml` | Pipeline de build e teste no Windows |
 
-Os dois documentos `PROMPT MESTRE` da raiz são os textos de requisitos originais que definiram o escopo do projeto.
-
 ## Latência
 
 Os números abaixo vêm de `docs/transport-performance.md`. Vale ler a ressalva antes de citá-los: **medem captura até decodificação, não pen-to-photon**, e o próprio documento se recusa a dizer que o USB é sempre o mais rápido, já que na rodada de base a mediana da LAN ficou 0,99 ms menor que a do USB.
