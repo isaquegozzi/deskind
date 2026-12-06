@@ -8,6 +8,8 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
 
 var failures = new List<string>();
 
@@ -22,7 +24,13 @@ Run("TCP stream framing", TestStreamFraming);
 Run("LAN authenticated datagram", TestLanAuthenticatedDatagram);
 Run("LAN pairing identity", TestLanPairingIdentity);
 Run("LAN TLS server identity", TestLanTlsServerIdentity);
+Run("LAN opt-in disabled by default on startup", TestHostStartupLanDisabledByDefault);
+Run("LAN mutual auth, PIN rate-limit/expiry, and no unauthenticated takeover", TestLanMutualAuthAndSessionTakeover);
+Run("LAN per-IP pre-auth Slowloris rate limiter", TestLanPreAuthPerIpSlowlorisProtection);
+Run("LAN concurrent PIN attempt cap", TestLanConcurrentPinAttemptCap);
+Run("LAN TLS mutual auth end-to-end", TestLanTlsMutualAuthEndToEnd);
 Run("LAN discovery codec", TestLanDiscoveryCodec);
+Run("monitor mapping state thread safety", TestMonitorMappingStateThreadSafety);
 Run("mouse input translation", TestMouseInputTranslation);
 Run("synthetic pen translation", TestSyntheticPenTranslation);
 Run("overlay stroke model", TestOverlayStrokeModel);
@@ -323,17 +331,693 @@ void TestLanPairingIdentity()
     Check(!first.AsSpan().SequenceEqual(second), "LAN session secrets were reused");
 
     var fingerprint = Convert.FromHexString(identity.CertificateFingerprint);
-    var challenge = ControlProtocolV1.EncodeLanPairChallenge(fingerprint);
+    var serverNonce = LanPairingAuthProtocol.CreateServerNonce();
+    var challenge = ControlProtocolV1.EncodeLanPairChallenge(
+        fingerprint,
+        serverNonce,
+        LanPairChallengeFlags.PairingWindowOpen);
     Check(ControlProtocolV1.PeekType(challenge) == ControlMessageType.LanPairChallenge,
         "LAN pair challenge type mismatch");
-    var confirm = ControlProtocolV1.EncodeForTests(ControlMessageType.LanPairConfirm, 0, fingerprint);
-    Check(ControlProtocolV1.DecodeLanPairConfirm(confirm).AsSpan().SequenceEqual(fingerprint),
-        "LAN pair confirmation fingerprint mismatch");
+    var decodedChallenge = ControlProtocolV1.DecodeLanPairChallenge(challenge);
+    Check(decodedChallenge.CertificateFingerprint.AsSpan().SequenceEqual(fingerprint),
+        "LAN pair challenge fingerprint mismatch");
+    Check(decodedChallenge.ServerNonce.AsSpan().SequenceEqual(serverNonce),
+        "LAN pair challenge nonce mismatch");
+    Check(decodedChallenge.Flags == LanPairChallengeFlags.PairingWindowOpen,
+        "LAN pair challenge flags mismatch");
+
+    // Legacy 32-byte fingerprint-only echo MUST be rejected!
+    var legacyEchoConfirm = ControlProtocolV1.EncodeForTests(ControlMessageType.LanPairConfirm, 0, fingerprint);
+    ExpectProtocolError(
+        () => ControlProtocolV1.DecodeLanPairConfirm(legacyEchoConfirm),
+        "Legacy fingerprint-only LAN_PAIR_CONFIRM echo was accepted");
+
+    // Structured mutual-auth confirm round-trip
+    using var clientKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var spki = clientKey.ExportSubjectPublicKeyInfo();
+    var pinProof = LanPairingAuthProtocol.ComputePinProof("K7M9-P2XQ", fingerprint, serverNonce, spki);
+    var transcript = LanPairingAuthProtocol.BuildAuthTranscript(
+        fingerprint,
+        serverNonce,
+        LanAuthMode.PairWithPin,
+        pinProof,
+        spki,
+        Encoding.UTF8.GetBytes("SM-X400"));
+    var sig = clientKey.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+    var confirm = ControlProtocolV1.EncodeLanPairConfirm(new LanPairConfirmMessage(
+        fingerprint,
+        LanAuthMode.PairWithPin,
+        pinProof,
+        spki,
+        sig,
+        "SM-X400"));
+    var decodedConfirm = ControlProtocolV1.DecodeLanPairConfirm(confirm);
+    Check(decodedConfirm.AuthMode == LanAuthMode.PairWithPin, "LAN pair confirm authMode mismatch");
+    Check(decodedConfirm.ClientName == "SM-X400", "LAN pair confirm clientName mismatch");
+    Check(decodedConfirm.ClientPublicKeySpki.AsSpan().SequenceEqual(spki), "LAN pair confirm SPKI mismatch");
+    Check(decodedConfirm.SignatureDer.AsSpan().SequenceEqual(sig), "LAN pair confirm signature mismatch");
+
+    var reject = ControlProtocolV1.EncodeLanPairReject(LanPairRejectReason.InvalidOrExpiredPin);
+    Check(ControlProtocolV1.DecodeLanPairReject(reject).Reason == LanPairRejectReason.InvalidOrExpiredPin,
+        "LAN pair reject roundtrip mismatch");
+
     var ack = ControlProtocolV1.EncodeLanPairAck(new LanPairAckMessage(7, first, 2, 1, 27186));
     Check(ControlProtocolV1.PeekType(ack) == ControlMessageType.LanPairAck,
         "LAN pair ack type mismatch");
-    Check(ack[^4] == 2 && ack[^3] == 1 && BinaryPrimitives.ReadUInt16LittleEndian(ack[^2..]) == 27186,
+    var decodedAck = ControlProtocolV1.DecodeLanPairAck(ack);
+    Check(decodedAck.SessionId == 7 && decodedAck.MonitorCount == 2 &&
+        decodedAck.SelectedMonitorIndex == 1 && decodedAck.UdpInputPort == 27186,
         "LAN pair ack metadata mismatch");
+}
+
+void TestHostStartupLanDisabledByDefault()
+{
+    var defaultStartup = HostStartupOptions.Parse([]);
+    Check(defaultStartup.ShowUi, "Default no-arg startup should enable UI");
+    Check(defaultStartup.EnableAll, "Default UI startup should enable outputs");
+    Check(!defaultStartup.EnableLan, "LAN MUST be disabled by default when launched with no arguments");
+    Check(!defaultStartup.StartLanPairing, "LAN pairing MUST be disabled by default");
+
+    var uiStartup = HostStartupOptions.Parse(["--ui"]);
+    Check(!uiStartup.EnableLan, "LAN MUST be disabled by default with --ui");
+
+    var headlessStartup = HostStartupOptions.Parse(["--headless"]);
+    Check(!headlessStartup.EnableLan, "LAN MUST be disabled by default with --headless");
+
+    var enableAllStartup = HostStartupOptions.Parse(["--enable-all"]);
+    Check(!enableAllStartup.EnableLan, "LAN MUST be disabled by default with --enable-all");
+
+    var optInLan = HostStartupOptions.Parse(["--enable-lan"]);
+    Check(optInLan.EnableLan && !optInLan.StartLanPairing, "Explicit --enable-lan should enable LAN without auto-opening pairing");
+
+    var optInLanWithPair = HostStartupOptions.Parse(["--enable-lan", "--pair-lan"]);
+    Check(optInLanWithPair.EnableLan && optInLanWithPair.StartLanPairing,
+        "Explicit --enable-lan --pair-lan should enable LAN and pairing");
+
+    var threwOnPairWithoutLan = false;
+    try
+    {
+        _ = HostStartupOptions.Parse(["--pair-lan"]);
+    }
+    catch (ArgumentException)
+    {
+        threwOnPairWithoutLan = true;
+    }
+    Check(threwOnPairWithoutLan, "--pair-lan without --enable-lan must be rejected");
+}
+
+void TestLanMutualAuthAndSessionTakeover()
+{
+    var hostFingerprint = SHA256.HashData(Encoding.UTF8.GetBytes("deskink-test-host-cert"));
+    var now = new DateTimeOffset(2026, 8, 15, 12, 0, 0, TimeSpan.Zero);
+    var tempStorePath = Path.Combine(Path.GetTempPath(), $"deskink-trusted-{Guid.NewGuid():N}.json");
+    try
+    {
+        var store = new LanTrustedClientStore(tempStorePath);
+        using var auth = new LanPairingAuthenticator(store, () => now, maxFailedAttempts: 5, defaultWindow: TimeSpan.FromMinutes(2));
+
+        using var clientA = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var clientB = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var spkiA = clientA.ExportSubjectPublicKeyInfo();
+        var spkiB = clientB.ExportSubjectPublicKeyInfo();
+
+        LanPairConfirmMessage BuildConfirm(
+            ECDsa key,
+            byte[] spki,
+            byte[] certFp,
+            byte[] nonce,
+            LanAuthMode mode,
+            string? pin,
+            string name)
+        {
+            var pinProof = mode == LanAuthMode.PairWithPin
+                ? LanPairingAuthProtocol.ComputePinProof(pin!, certFp, nonce, spki)
+                : new byte[LanPairingAuthProtocol.PinProofBytes];
+            var transcript = LanPairingAuthProtocol.BuildAuthTranscript(
+                certFp,
+                nonce,
+                mode,
+                pinProof,
+                spki,
+                Encoding.UTF8.GetBytes(name));
+            var sig = key.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+            return new LanPairConfirmMessage(certFp, mode, pinProof, spki, sig, name);
+        }
+
+        // 1. Untrusted client reconnect without prior pairing MUST fail (no blind auto-pairing).
+        var nonce1 = LanPairingAuthProtocol.CreateServerNonce();
+        var untrustedReconnect = auth.Authenticate(
+            hostFingerprint,
+            nonce1,
+            BuildConfirm(clientA, spkiA, hostFingerprint, nonce1, LanAuthMode.Reconnect, null, "Tablet-A"));
+        Check(!untrustedReconnect.Authenticated && untrustedReconnect.RejectReason == LanPairRejectReason.PairingRequired,
+            "Untrusted client reconnect should be rejected with PairingRequired");
+
+        // 2. PairWithPin while no pairing window is open MUST fail.
+        var nonceClosed = LanPairingAuthProtocol.CreateServerNonce();
+        var closedWindow = auth.Authenticate(
+            hostFingerprint,
+            nonceClosed,
+            BuildConfirm(clientA, spkiA, hostFingerprint, nonceClosed, LanAuthMode.PairWithPin, "K7M9-P2XQ", "Tablet-A"));
+        Check(!closedWindow.Authenticated && closedWindow.RejectReason == LanPairRejectReason.InvalidOrExpiredPin,
+            "Pairing while window is closed must fail");
+
+        // 3. Invalid PIN attempts are rate-limited and invalidate the pairing PIN after 5 failures.
+        var window1 = auth.StartPairingWindow();
+        Check(window1.IsOpen && !string.IsNullOrWhiteSpace(window1.FormattedPin), "Pairing window failed to open");
+        var wrongPin = window1.FormattedPin == "2222-2222" ? "3333-3333" : "2222-2222";
+        for (var attempt = 1; attempt <= 4; attempt++)
+        {
+            var nonce = LanPairingAuthProtocol.CreateServerNonce();
+            var wrongResult = auth.Authenticate(
+                hostFingerprint,
+                nonce,
+                BuildConfirm(clientA, spkiA, hostFingerprint, nonce, LanAuthMode.PairWithPin, wrongPin, "Tablet-A"));
+            Check(!wrongResult.Authenticated && wrongResult.RejectReason == LanPairRejectReason.InvalidOrExpiredPin,
+                $"Expected InvalidOrExpiredPin on bad attempt {attempt}");
+        }
+        var nonce5 = LanPairingAuthProtocol.CreateServerNonce();
+        var fifthBad = auth.Authenticate(
+            hostFingerprint,
+            nonce5,
+            BuildConfirm(clientA, spkiA, hostFingerprint, nonce5, LanAuthMode.PairWithPin, wrongPin, "Tablet-A"));
+        Check(!fifthBad.Authenticated && fifthBad.RejectReason == LanPairRejectReason.RateLimited,
+            "5th bad PIN attempt must trigger RateLimited and invalidate PIN");
+        Check(!auth.GetPairingWindowSnapshot().IsOpen, "Pairing window must close after rate limit");
+
+        // Even the formerly valid PIN must fail after invalidation.
+        var nonceAfterLockout = LanPairingAuthProtocol.CreateServerNonce();
+        var afterLockout = auth.Authenticate(
+            hostFingerprint,
+            nonceAfterLockout,
+            BuildConfirm(clientA, spkiA, hostFingerprint, nonceAfterLockout, LanAuthMode.PairWithPin, window1.FormattedPin, "Tablet-A"));
+        Check(!afterLockout.Authenticated, "Invalidated PIN was accepted after rate limit");
+
+        // 4. Expired PIN MUST be rejected.
+        var window2 = auth.StartPairingWindow(TimeSpan.FromSeconds(120));
+        now = now.AddSeconds(121);
+        var nonceExpired = LanPairingAuthProtocol.CreateServerNonce();
+        var expiredResult = auth.Authenticate(
+            hostFingerprint,
+            nonceExpired,
+            BuildConfirm(clientA, spkiA, hostFingerprint, nonceExpired, LanAuthMode.PairWithPin, window2.FormattedPin, "Tablet-A"));
+        Check(!expiredResult.Authenticated && expiredResult.RejectReason == LanPairRejectReason.InvalidOrExpiredPin,
+            "Expired pairing PIN was accepted");
+
+        // 5. MITM / wrong server cert fingerprint or wrong nonce signature MUST fail.
+        var window3 = auth.StartPairingWindow();
+        var nonceReal = LanPairingAuthProtocol.CreateServerNonce();
+        var mitmCertFp = SHA256.HashData(Encoding.UTF8.GetBytes("mitm-fake-cert"));
+        var mitmAttempt = BuildConfirm(clientA, spkiA, mitmCertFp, nonceReal, LanAuthMode.PairWithPin, window3.FormattedPin, "Tablet-A");
+        var mitmResult = auth.Authenticate(hostFingerprint, nonceReal, mitmAttempt);
+        Check(!mitmResult.Authenticated && mitmResult.RejectReason == LanPairRejectReason.InvalidSignature,
+            "MITM mismatched certificate fingerprint was accepted");
+
+        // Tampered signature MUST fail.
+        var validConfirm = BuildConfirm(clientA, spkiA, hostFingerprint, nonceReal, LanAuthMode.PairWithPin, window3.FormattedPin, "Tablet-A");
+        var badSig = validConfirm.SignatureDer.ToArray();
+        badSig[^1] ^= 0xFF;
+        var tamperedSigResult = auth.Authenticate(
+            hostFingerprint,
+            nonceReal,
+            validConfirm with { SignatureDer = badSig });
+        Check(!tamperedSigResult.Authenticated && tamperedSigResult.RejectReason == LanPairRejectReason.InvalidSignature,
+            "Tampered ECDSA signature was accepted");
+
+        // 6. Valid single-use PIN + valid ECDSA P-256 signature succeeds and persists key.
+        var pairedA = auth.Authenticate(hostFingerprint, nonceReal, validConfirm);
+        Check(pairedA.Authenticated && pairedA.NewlyPaired && pairedA.ClientName == "Tablet-A",
+            "Valid pairing attempt was rejected");
+        Check(!auth.GetPairingWindowSnapshot().IsOpen, "Single-use PIN must be wiped immediately after success");
+        Check(store.Count == 1, "Trusted client was not persisted");
+
+        // Single-use check: second client cannot reuse consumed PIN.
+        var nonceReuse = LanPairingAuthProtocol.CreateServerNonce();
+        var pinReuse = auth.Authenticate(
+            hostFingerprint,
+            nonceReuse,
+            BuildConfirm(clientB, spkiB, hostFingerprint, nonceReuse, LanAuthMode.PairWithPin, window3.FormattedPin, "Tablet-B"));
+        Check(!pinReuse.Authenticated, "Consumed single-use PIN was accepted for a second device");
+
+        // Reload from disk and verify Client A reconnects with fresh nonce + signature (no PIN).
+        var reloadedStore = new LanTrustedClientStore(tempStorePath);
+        using var reloadedAuth = new LanPairingAuthenticator(reloadedStore, () => now);
+        var nonceReconnect = LanPairingAuthProtocol.CreateServerNonce();
+        var reconnectA = reloadedAuth.Authenticate(
+            hostFingerprint,
+            nonceReconnect,
+            BuildConfirm(clientA, spkiA, hostFingerprint, nonceReconnect, LanAuthMode.Reconnect, null, "Tablet-A"));
+        Check(reconnectA.Authenticated && !reconnectA.NewlyPaired,
+            "Paired trusted client failed to reconnect with valid signature");
+
+        // Replaying old signature against a fresh server nonce MUST fail.
+        var nonceFresh = LanPairingAuthProtocol.CreateServerNonce();
+        var replayAttempt = BuildConfirm(clientA, spkiA, hostFingerprint, nonceReconnect, LanAuthMode.Reconnect, null, "Tablet-A");
+        var replayResult = reloadedAuth.Authenticate(hostFingerprint, nonceFresh, replayAttempt);
+        Check(!replayResult.Authenticated && replayResult.RejectReason == LanPairRejectReason.InvalidSignature,
+            "Replayed signature against new server nonce was accepted");
+
+        // 7. Session takeover arbiter: NEVER allow unauthenticated takeover even after >8s (e.g. 60s) idle!
+        var arbiter = new LanSessionArbiter(TimeSpan.FromSeconds(8), () => now);
+        using var activeCts = new CancellationTokenSource();
+        arbiter.Activate(reconnectA.ClientKeyFingerprintHex!, activeCts);
+
+        // Advance time well beyond 8s stale window.
+        now = now.AddSeconds(60);
+        var unauthenticatedTakeover = arbiter.TryRequestTakeover(
+            LanAuthResult.Rejected(LanPairRejectReason.PairingRequired));
+        Check(!unauthenticatedTakeover, "Unauthenticated peer was allowed to supersede stale session");
+        Check(!activeCts.IsCancellationRequested, "Unauthenticated peer cancelled active session");
+
+        // Pair Client B legitimately so we can verify authenticated takeover rules.
+        var windowB = reloadedAuth.StartPairingWindow();
+        var nonceB = LanPairingAuthProtocol.CreateServerNonce();
+        var pairedB = reloadedAuth.Authenticate(
+            hostFingerprint,
+            nonceB,
+            BuildConfirm(clientB, spkiB, hostFingerprint, nonceB, LanAuthMode.PairWithPin, windowB.FormattedPin, "Tablet-B"));
+        Check(pairedB.Authenticated && pairedB.NewlyPaired, "Client B pairing failed");
+
+        // Reset activity so session is fresh (not stale): different trusted client reconnect must NOT hijack active session.
+        arbiter.RecordActivity();
+        now = now.AddSeconds(2);
+        var reconnectB = LanAuthResult.Approved(pairedB.ClientKeyFingerprintHex!, "Tablet-B", newlyPaired: false);
+        Check(!arbiter.TryRequestTakeover(reconnectB),
+            "Different client superseded active non-stale session");
+        Check(!activeCts.IsCancellationRequested, "Active non-stale session was cancelled by another client");
+
+        // Same authenticated client reconnecting IS allowed to supersede its own session.
+        Check(arbiter.TryRequestTakeover(reconnectA),
+            "Same authenticated client could not supersede its own connection");
+        Check(activeCts.IsCancellationRequested, "Previous connection CTS was not cancelled for same-client reconnect");
+
+        // Fresh active session for Client A, now idle > 8s: authenticated trusted Client B CAN supersede stale session.
+        using var staleCts = new CancellationTokenSource();
+        arbiter.Activate(reconnectA.ClientKeyFingerprintHex!, staleCts);
+        now = now.AddSeconds(10);
+        Check(arbiter.TryRequestTakeover(reconnectB),
+            "Authenticated trusted client should be allowed to replace stale (>8s) session");
+        Check(staleCts.IsCancellationRequested, "Stale session was not cancelled for authenticated trusted client");
+
+        // 8. Deterministic cross-platform PBKDF2 + transcript check (mirrored in Android LanMutualAuthTest).
+        var fixedCertFp = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+        var fixedNonce = Enumerable.Range(1, 32).Select(i => (byte)(i * 3)).ToArray();
+        var fixedPub = Enumerable.Range(0, 91).Select(i => (byte)(0x30 + (i % 127))).ToArray();
+        var fixedProof = LanPairingAuthProtocol.ComputePinProof("K7M9-P2XQ", fixedCertFp, fixedNonce, fixedPub);
+        var fixedTranscript = LanPairingAuthProtocol.BuildAuthTranscript(
+            fixedCertFp,
+            fixedNonce,
+            LanAuthMode.PairWithPin,
+            fixedProof,
+            fixedPub,
+            Encoding.UTF8.GetBytes("DeskInkTest"));
+        Check(fixedProof.Length == 32 && fixedTranscript.Length == 19 + 32 + 32 + 1 + 32 + 2 + 91 + 2 + 11,
+            "Deterministic cross-platform transcript/proof length mismatch");
+        var proofHex = Convert.ToHexString(SHA256.HashData(fixedProof));
+        var transcriptHex = Convert.ToHexString(SHA256.HashData(fixedTranscript));
+        Check(proofHex == "5A5C8B4B24D81E23B2B6B5297EBAE299664EDB1E5BD2F1646CD1C6081BFB7E23",
+            $"Cross-platform pinProof digest mismatch: {proofHex}");
+        Check(transcriptHex == "0294F289BB1994B47285CA520C54A6E7D193CA93E63EFC0BDF2EFCE709EAC0FD",
+            $"Cross-platform transcript digest mismatch: {transcriptHex}");
+    }
+    finally
+    {
+        if (File.Exists(tempStorePath)) File.Delete(tempStorePath);
+    }
+}
+
+void TestLanPreAuthPerIpSlowlorisProtection()
+{
+    var limiter = new LanPreAuthRateLimiter(maxGlobalConcurrent: 16, maxPerIpConcurrent: 2);
+    var rogueIp = IPAddress.Parse("192.168.1.50");
+    var rogueIpMappedV6 = rogueIp.MapToIPv6();
+
+    // Rogue IP acquires its 2 per-IP slots.
+    Check(limiter.TryAcquire(rogueIp, out var rogueLease1) && rogueLease1 is not null, "Rogue slot 1 should succeed");
+    Check(limiter.TryAcquire(rogueIp, out var rogueLease2) && rogueLease2 is not null, "Rogue slot 2 should succeed");
+
+    // 3rd attempt from same IP (including IPv4-mapped IPv6 form) MUST be rejected immediately.
+    Check(!limiter.TryAcquire(rogueIp, out var rogueBlocked) && rogueBlocked is null,
+        "3rd concurrent pre-auth from same IP must be rejected");
+    Check(!limiter.TryAcquire(rogueIpMappedV6, out var rogueMappedBlocked) && rogueMappedBlocked is null,
+        "IPv4-mapped IPv6 form of same rogue IP must share per-IP quota");
+
+    // Legitimate devices from other IPs MUST NOT be starved by the rogue IP.
+    var legitimateLeases = new List<LanPreAuthRateLimiter.LanPreAuthLease>();
+    for (var i = 0; i < 7; i++)
+    {
+        var legitIp = IPAddress.Parse($"192.168.1.{100 + i}");
+        Check(limiter.TryAcquire(legitIp, out var l1) && l1 is not null, $"Legit IP {legitIp} slot 1 blocked");
+        Check(limiter.TryAcquire(legitIp, out var l2) && l2 is not null, $"Legit IP {legitIp} slot 2 blocked");
+        legitimateLeases.Add(l1!);
+        legitimateLeases.Add(l2!);
+    }
+    Check(limiter.ActiveGlobalCount == 16, $"Expected 16 active global slots, got {limiter.ActiveGlobalCount}");
+
+    // Global cap (16) reached: new IP rejected until a slot frees.
+    var overflowIp = IPAddress.Parse("192.168.1.250");
+    Check(!limiter.TryAcquire(overflowIp, out var overflowLease) && overflowLease is null,
+        "17th global pre-auth slot should be rejected");
+
+    // Idempotent double-dispose must not over-decrement.
+    rogueLease1!.Dispose();
+    rogueLease1.Dispose();
+    Check(limiter.ActiveGlobalCount == 15, $"Double dispose corrupted global count: {limiter.ActiveGlobalCount}");
+    Check(limiter.TryAcquire(overflowIp, out var recoveredLease) && recoveredLease is not null,
+        "Slot did not become available after lease release");
+
+    // Release all leases and verify dictionary tracking returns cleanly to 0 (no memory leak).
+    recoveredLease!.Dispose();
+    rogueLease2!.Dispose();
+    foreach (var lease in legitimateLeases) lease.Dispose();
+    Check(limiter.ActiveGlobalCount == 0, $"ActiveGlobalCount leaked: {limiter.ActiveGlobalCount}");
+    Check(limiter.TrackedIpCount == 0, $"TrackedIpCount leaked: {limiter.TrackedIpCount}");
+}
+
+void TestLanConcurrentPinAttemptCap()
+{
+    var hostFingerprint = SHA256.HashData(Encoding.UTF8.GetBytes("deskink-concurrent-pin-host"));
+    var store = new LanTrustedClientStore();
+    using var auth = new LanPairingAuthenticator(store, maxFailedAttempts: 5);
+    var window = auth.StartPairingWindow(TimeSpan.FromMinutes(2));
+    var wrongPin = window.FormattedPin == "2222-2222" ? "3333-3333" : "2222-2222";
+
+    using var clientKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var spki = clientKey.ExportSubjectPublicKeyInfo();
+
+    const int concurrency = 20;
+    var prepared = Enumerable.Range(0, concurrency).Select(_ =>
+    {
+        var nonce = LanPairingAuthProtocol.CreateServerNonce();
+        var pinProof = LanPairingAuthProtocol.ComputePinProof(wrongPin, hostFingerprint, nonce, spki);
+        var transcript = LanPairingAuthProtocol.BuildAuthTranscript(
+            hostFingerprint,
+            nonce,
+            LanAuthMode.PairWithPin,
+            pinProof,
+            spki,
+            Encoding.UTF8.GetBytes("BruteForcer"));
+        var sig = clientKey.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        var confirm = new LanPairConfirmMessage(
+            hostFingerprint,
+            LanAuthMode.PairWithPin,
+            pinProof,
+            spki,
+            sig,
+            "BruteForcer");
+        return (nonce, confirm);
+    }).ToArray();
+
+    using var go = new ManualResetEventSlim(false);
+    var tasks = prepared.Select(item => Task.Run(() =>
+    {
+        go.Wait();
+        return auth.Authenticate(hostFingerprint, item.nonce, item.confirm);
+    })).ToArray();
+
+    go.Set();
+    var results = Task.WhenAll(tasks).GetAwaiter().GetResult();
+
+    Check(results.All(r => !r.Authenticated), "Wrong PIN attempt succeeded under concurrency");
+    Check(auth.TotalPinProofEvaluations == 5,
+        $"Concurrent wrong PINs must execute strictly <= 5 PBKDF2 evaluations (observed {auth.TotalPinProofEvaluations})");
+    Check(results.Any(r => r.RejectReason == LanPairRejectReason.RateLimited),
+        "Expected RateLimited rejection during concurrent brute-force burst");
+    Check(!auth.GetPairingWindowSnapshot().IsOpen,
+        "Pairing window must be closed and invalidated after concurrent failed attempts");
+
+    // Verify valid PIN can no longer be used after concurrent lockout.
+    var validNonce = LanPairingAuthProtocol.CreateServerNonce();
+    var validProof = LanPairingAuthProtocol.ComputePinProof(window.FormattedPin!, hostFingerprint, validNonce, spki);
+    var validTranscript = LanPairingAuthProtocol.BuildAuthTranscript(
+        hostFingerprint,
+        validNonce,
+        LanAuthMode.PairWithPin,
+        validProof,
+        spki,
+        Encoding.UTF8.GetBytes("Legit"));
+    var validSig = clientKey.SignData(validTranscript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+    var postLockout = auth.Authenticate(
+        hostFingerprint,
+        validNonce,
+        new LanPairConfirmMessage(hostFingerprint, LanAuthMode.PairWithPin, validProof, spki, validSig, "Legit"));
+    Check(!postLockout.Authenticated, "Valid PIN was accepted after concurrent lockout");
+}
+
+void TestLanTlsMutualAuthEndToEnd()
+{
+    using var hostIdentity = LanPairingIdentity.Create(TimeSpan.FromMinutes(10));
+    var hostFingerprint = Convert.FromHexString(hostIdentity.CertificateFingerprint);
+    var store = new LanTrustedClientStore();
+    using var authenticator = new LanPairingAuthenticator(store);
+    using var clientKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var clientSpki = clientKey.ExportSubjectPublicKeyInfo();
+
+    var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+    async Task ServeOneAsync(CancellationToken token)
+    {
+        using var accepted = await listener.AcceptTcpClientAsync(token);
+        using var tls = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificate = hostIdentity.Certificate,
+            ClientCertificateRequired = false,
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        }, token);
+        var serverNonce = LanPairingAuthProtocol.CreateServerNonce();
+        var flags = authenticator.GetPairingWindowSnapshot().IsOpen
+            ? LanPairChallengeFlags.PairingWindowOpen
+            : LanPairChallengeFlags.None;
+        await FramedStream.WriteAsync(
+            tls,
+            ControlProtocolV1.EncodeLanPairChallenge(hostFingerprint, serverNonce, flags),
+            token);
+        var confirmFrame = await FramedStream.ReadAsync(tls, DeskInkConstants.MaximumControlFrameBytes, token)
+            ?? throw new EndOfStreamException();
+        LanPairConfirmMessage confirm;
+        try
+        {
+            confirm = ControlProtocolV1.DecodeLanPairConfirm(confirmFrame);
+        }
+        catch (ProtocolException)
+        {
+            await FramedStream.WriteAsync(
+                tls,
+                ControlProtocolV1.EncodeLanPairReject(LanPairRejectReason.InvalidSignature),
+                token);
+            return;
+        }
+        var result = authenticator.Authenticate(hostFingerprint, serverNonce, confirm);
+        if (!result.Authenticated)
+        {
+            await FramedStream.WriteAsync(
+                tls,
+                ControlProtocolV1.EncodeLanPairReject(result.RejectReason ?? LanPairRejectReason.InvalidSignature),
+                token);
+            return;
+        }
+        var secret = hostIdentity.CreateSessionSecret();
+        await FramedStream.WriteAsync(
+            tls,
+            ControlProtocolV1.EncodeLanPairAck(new LanPairAckMessage(0x123456789ABCDEF0, secret, 1, 0, 27186)),
+            token);
+    }
+
+    async Task<byte[]> RunClientAsync(Func<LanPairChallengeMessage, byte[]> buildConfirmFrame, CancellationToken token)
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port, token);
+        using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, (_, _, _, _) => true);
+        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "DeskInk LAN Pairing",
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        }, token);
+        var challengeFrame = await FramedStream.ReadAsync(tls, DeskInkConstants.MaximumControlFrameBytes, token)
+            ?? throw new EndOfStreamException();
+        var challenge = ControlProtocolV1.DecodeLanPairChallenge(challengeFrame);
+        await FramedStream.WriteAsync(tls, buildConfirmFrame(challenge), token);
+        return await FramedStream.ReadAsync(tls, DeskInkConstants.MaximumControlFrameBytes, token)
+            ?? throw new EndOfStreamException();
+    }
+
+    try
+    {
+        // 1. Legacy fingerprint-echo client over real TLS MUST be rejected.
+        var s1 = ServeOneAsync(timeout.Token);
+        var r1 = RunClientAsync(
+            ch => ControlProtocolV1.EncodeForTests(ControlMessageType.LanPairConfirm, 0, ch.CertificateFingerprint),
+            timeout.Token).GetAwaiter().GetResult();
+        s1.GetAwaiter().GetResult();
+        Check(ControlProtocolV1.PeekType(r1) == ControlMessageType.LanPairReject,
+            "Legacy fingerprint echo over TLS did not receive LAN_PAIR_REJECT");
+
+        // 2. Pair with valid single-use PIN + ECDSA P-256 signature over real TLS.
+        var pinWindow = authenticator.StartPairingWindow();
+        var s2 = ServeOneAsync(timeout.Token);
+        var r2 = RunClientAsync(ch =>
+        {
+            var proof = LanPairingAuthProtocol.ComputePinProof(
+                pinWindow.FormattedPin!,
+                ch.CertificateFingerprint,
+                ch.ServerNonce,
+                clientSpki);
+            var transcript = LanPairingAuthProtocol.BuildAuthTranscript(
+                ch.CertificateFingerprint,
+                ch.ServerNonce,
+                LanAuthMode.PairWithPin,
+                proof,
+                clientSpki,
+                Encoding.UTF8.GetBytes("Pixel-Tablet"));
+            var sig = clientKey.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+            return ControlProtocolV1.EncodeLanPairConfirm(new LanPairConfirmMessage(
+                ch.CertificateFingerprint,
+                LanAuthMode.PairWithPin,
+                proof,
+                clientSpki,
+                sig,
+                "Pixel-Tablet"));
+        }, timeout.Token).GetAwaiter().GetResult();
+        s2.GetAwaiter().GetResult();
+        Check(ControlProtocolV1.PeekType(r2) == ControlMessageType.LanPairAck,
+            "Valid mutual-auth pairing over TLS did not receive LAN_PAIR_ACK");
+        var ack2 = ControlProtocolV1.DecodeLanPairAck(r2);
+        Check(ack2.SessionSecret.Length == 32, "Session secret missing from LAN_PAIR_ACK");
+
+        // 3. Reconnect with trusted client key signature (no PIN) over real TLS.
+        var s3 = ServeOneAsync(timeout.Token);
+        var r3 = RunClientAsync(ch =>
+        {
+            var zeroProof = new byte[LanPairingAuthProtocol.PinProofBytes];
+            var transcript = LanPairingAuthProtocol.BuildAuthTranscript(
+                ch.CertificateFingerprint,
+                ch.ServerNonce,
+                LanAuthMode.Reconnect,
+                zeroProof,
+                clientSpki,
+                Encoding.UTF8.GetBytes("Pixel-Tablet"));
+            var sig = clientKey.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+            return ControlProtocolV1.EncodeLanPairConfirm(new LanPairConfirmMessage(
+                ch.CertificateFingerprint,
+                LanAuthMode.Reconnect,
+                zeroProof,
+                clientSpki,
+                sig,
+                "Pixel-Tablet"));
+        }, timeout.Token).GetAwaiter().GetResult();
+        s3.GetAwaiter().GetResult();
+        Check(ControlProtocolV1.PeekType(r3) == ControlMessageType.LanPairAck,
+            "Trusted reconnect over TLS did not receive LAN_PAIR_ACK");
+    }
+    finally
+    {
+        listener.Stop();
+    }
+}
+
+void TestMonitorMappingStateThreadSafety()
+{
+    var monitors = new[]
+    {
+        new DesktopRectangle(0, 0, 1920, 1080),
+        new DesktopRectangle(1920, 0, 2560, 1440),
+    };
+    var virtualDesktop = new DesktopRectangle(0, 0, 4480, 1440);
+
+    (DesktopCoordinateMapper Mapper, string Description) Factory(
+        int monitorIndex,
+        CoordinateMappingSettings settings,
+        SurfaceSize? surface)
+    {
+        var rect = monitors[monitorIndex];
+        return (new DesktopCoordinateMapper(rect, virtualDesktop, settings, surface), $"Monitor {monitorIndex}");
+    }
+
+    var initialSettings = CoordinateMappingSettings.Default;
+    var (initialMapper, initialDesc) = Factory(0, initialSettings, null);
+    var state = new MonitorMappingState(new MonitorMappingSnapshot(0, initialDesc, initialSettings, null, initialMapper));
+
+    var settingsPool = new[]
+    {
+        CoordinateMappingSettings.Default,
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.Center, MonitorRegion.LeftHalf),
+        new CoordinateMappingSettings(AspectRatioMode.FitTablet, AspectAlignment.End, MonitorRegion.RightHalf),
+        new CoordinateMappingSettings(AspectRatioMode.FitMonitor, AspectAlignment.Start, MonitorRegion.Center80),
+    };
+    var surfaces = new SurfaceSize?[]
+    {
+        null,
+        new SurfaceSize(2560, 1600),
+        new SurfaceSize(2000, 1200),
+    };
+
+    var stop = 0;
+    Exception? observedError = null;
+    void RecordError(Exception exception) => Interlocked.CompareExchange(ref observedError, exception, null);
+
+    var writers = Enumerable.Range(0, 4).Select(workerId => Task.Run(() =>
+    {
+        try
+        {
+            for (var i = 0; i < 4_000; i++)
+            {
+                if ((i + workerId) % 2 == 0)
+                {
+                    state.SetMonitor((i + workerId) % monitors.Length, Factory);
+                }
+                else
+                {
+                    var settings = settingsPool[(i + workerId) % settingsPool.Length];
+                    var surface = surfaces[(i + workerId) % surfaces.Length];
+                    state.SetMapping(
+                        settings,
+                        surface,
+                        idx => Math.Clamp(idx, 0, monitors.Length - 1),
+                        Factory);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            RecordError(exception);
+        }
+    })).ToArray();
+
+    var readers = Enumerable.Range(0, 4).Select(readerId => Task.Run(() =>
+    {
+        _ = readerId;
+        try
+        {
+            while (Volatile.Read(ref stop) == 0)
+            {
+                var snapshot = state.Current;
+                if (snapshot.Mapper.Settings != snapshot.MappingSettings)
+                    throw new InvalidOperationException("Observed torn mapping settings vs mapper");
+                if (snapshot.Mapper.TabletSurface != snapshot.TabletSurface)
+                    throw new InvalidOperationException("Observed torn tablet surface vs mapper");
+                if (snapshot.Mapper.TargetMonitor != monitors[snapshot.MonitorIndex])
+                    throw new InvalidOperationException("Observed torn monitor index vs target monitor");
+                var mapped = snapshot.Mapper.Map(32768, 32768);
+                var virtualPixel = snapshot.Mapper.MapToVirtualPixel(16384, 49152);
+                if (mapped.X < 0 || virtualPixel.X < 0)
+                    throw new InvalidOperationException("Unexpected negative mapped coordinate");
+            }
+        }
+        catch (Exception exception)
+        {
+            RecordError(exception);
+        }
+    })).ToArray();
+
+    Task.WaitAll(writers);
+    Volatile.Write(ref stop, 1);
+    Task.WaitAll(readers);
+    if (observedError is not null)
+        throw new InvalidOperationException($"MonitorMappingState concurrency failure: {observedError.Message}", observedError);
 }
 
 void TestLanTlsServerIdentity()

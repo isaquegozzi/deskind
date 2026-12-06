@@ -14,6 +14,8 @@ class AdbUsbTransport(
     private val controlPort: Int = 27183,
     private val inputPort: Int = 27184,
 ) : InputTransport {
+    // Strict lock hierarchy: lifecycleGate -> controlWriteGate (inputWriteGate is a leaf lock).
+    // Never acquire lifecycleGate while holding controlWriteGate or inputWriteGate.
     private val lifecycleGate = Any()
     private val controlWriteGate = Any()
     private val inputWriteGate = Any()
@@ -129,9 +131,12 @@ class AdbUsbTransport(
 
     override fun sendInput(frame: ByteArray) {
         val generation = connectionGeneration.get()
+        var writeFailure: Exception? = null
         synchronized(inputWriteGate) {
-            inputSocket.takeIf { state == TransportState.CONNECTED }
-                ?: throw IllegalStateException("USB transport is disconnected")
+            if (connectionGeneration.get() != generation || state != TransportState.CONNECTED) {
+                throw IllegalStateException("USB transport is disconnected")
+            }
+            inputSocket ?: throw IllegalStateException("USB transport is disconnected")
             val output = inputOutput ?: throw IllegalStateException("USB input stream is unavailable")
             try {
                 TcpFraming.write(output, frame)
@@ -140,17 +145,23 @@ class AdbUsbTransport(
                     bytesSent = metrics.bytesSent + frame.size,
                 )
             } catch (failure: Exception) {
-                handleRuntimeFailure(generation, failure)
-                throw failure
+                writeFailure = failure
             }
+        }
+        writeFailure?.let { failure ->
+            handleRuntimeFailure(generation, failure)
+            throw failure
         }
     }
 
     override fun sendControl(frame: ByteArray) {
         val generation = connectionGeneration.get()
+        var writeFailure: Exception? = null
         synchronized(controlWriteGate) {
-            controlSocket.takeIf { state == TransportState.CONNECTED }
-                ?: throw IllegalStateException("USB transport is disconnected")
+            if (connectionGeneration.get() != generation || state != TransportState.CONNECTED) {
+                throw IllegalStateException("USB transport is disconnected")
+            }
+            controlSocket ?: throw IllegalStateException("USB transport is disconnected")
             val output = controlOutput ?: throw IllegalStateException("USB control stream is unavailable")
             try {
                 TcpFraming.write(output, frame)
@@ -159,9 +170,12 @@ class AdbUsbTransport(
                     bytesSent = metrics.bytesSent + frame.size,
                 )
             } catch (failure: Exception) {
-                handleRuntimeFailure(generation, failure)
-                throw failure
+                writeFailure = failure
             }
+        }
+        writeFailure?.let { failure ->
+            handleRuntimeFailure(generation, failure)
+            throw failure
         }
     }
 

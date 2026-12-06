@@ -20,17 +20,29 @@ configurações e logs.
 
 - ADB listeners fazem bind somente em loopback por padrão; o tunnel é configurado
   para serial explícito.
+- Listeners LAN (`0.0.0.0:27185-27187`) ficam **desativados por padrão** tanto no
+  modo GUI quanto no modo headless, exigindo opt-in explícito (`--enable-lan` ou
+  botão **Ativar LAN**).
 - Handshake sempre negocia versão e session id aleatório. O modo ADB confia na
   autorização do ADB para o transporte, mas mantém validação e lifecycle.
-- LAN (M6) exige pairing explícito, segredo aleatório do SO e mensagens
-  autenticadas com primitiva padrão (candidato: HMAC-SHA-256 com tag truncada
-  somente após revisão). Nonce/session/sequence impedem replay entre sessões.
+- LAN exige autenticação criptográfica mútua sobre TLS 1.2/1.3: o cliente possui
+  chave persistente ECDSA P-256 (`AndroidKeyStore`) e assina um desafio/nonce
+  fresco de 32 bytes do host. Novos dispositivos exigem aprovação explícita no
+  host por PIN aleatório de uso único (TTL de 2 min, comparação em tempo
+  constante sobre prova PBKDF2-HMAC-SHA256 vinculada ao certificado TLS e nonce,
+  invalidado após 5 tentativas incorretas). Reconexões autenticam somente chaves
+  públicas previamente pareadas e revogáveis no host.
+- Peers não autenticados nunca podem encerrar ou assumir uma sessão LAN ativa,
+  mesmo após inatividade prolongada.
+- Mensagens UDP de input LAN são autenticadas por HMAC-SHA-256 (tag de 16 bytes
+  verificada em tempo constante) com segredo aleatório de 32 bytes por sessão.
+- Builds de release Android falham fechados (*fail-closed*) se as credenciais de
+  assinatura de release estiverem ausentes; a chave `debug` nunca é usada em release.
 - Parser aplica limites antes de alocar, rejeita NaN/Infinity/flags reservadas,
-  valida CRC/tag em tempo constante quando aplicável e nunca injeta pacote inválido.
+  valida tag em tempo constante quando aplicável e nunca injeta pacote inválido.
 - Disconnect/timeout/cancel libera pen, mouse buttons e modifiers.
-- Segredos não entram em logs; logs de coordenadas são opt-in de diagnóstico.
+- Segredos e PINs de pareamento não entram em logs nem em diagnósticos copiáveis.
 - Atalhos são combinações declarativas allowlisted; sem shell/process execution.
-- Host sem pairing não abre listener LAN para input.
 
 ## Pendências por gate
 

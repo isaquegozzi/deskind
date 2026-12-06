@@ -17,17 +17,22 @@ namespace DeskInk.WindowsHost;
 public sealed class DeskInkHost : IAsyncDisposable
 {
     private const int SioUdpConnReset = -1744830452;
-    private const int LanHandshakeTimeoutMs = 15_000;
+    private const int LanHandshakeTimeoutMs = 5_000;
+    private const int LanRejectWriteTimeoutMs = 2_000;
+    private const int MaxConcurrentLanPreAuth = 16;
+    private const int MaxConcurrentLanPreAuthPerIp = 2;
     private const double LanStaleSessionSeconds = 8.0;
 
     private readonly TcpListener _controlListener = new(IPAddress.Loopback, DeskInkConstants.ControlPort);
     private readonly TcpListener _inputListener = new(IPAddress.Loopback, DeskInkConstants.InputPort);
-    private readonly TcpListener? _lanControlListener;
-    private readonly UdpClient? _lanInputListener;
-    private readonly UdpClient? _lanDiscoveryListener;
-    private readonly LanPairingIdentity? _lanIdentity;
-    private readonly SemaphoreSlim _lanPairingGate = new(1, 1);
-    private readonly object _lanConnectionGate = new();
+    private readonly LanPreAuthRateLimiter _lanPreAuthLimiter = new(
+        MaxConcurrentLanPreAuth,
+        MaxConcurrentLanPreAuthPerIp);
+    private readonly SemaphoreSlim _lanSessionGate = new(1, 1);
+    private readonly LanTrustedClientStore _trustedLanClients;
+    private readonly LanPairingAuthenticator _lanAuthenticator;
+    private readonly LanSessionArbiter _lanSessionArbiter = new(TimeSpan.FromSeconds(LanStaleSessionSeconds));
+    private readonly object _lanLifecycleGate = new();
     private readonly object _usbConnectionGate = new();
     private readonly object _mappingGate = new();
     private readonly SessionRegistry _sessions = new();
@@ -37,19 +42,25 @@ public sealed class DeskInkHost : IAsyncDisposable
     private readonly OverlayWindowController? _overlay;
     private readonly KeyboardShortcutController? _shortcutInput;
     private readonly bool _persistSettings;
-    private readonly bool _lanRequested;
-    private readonly IReadOnlyList<string> _lanAddresses;
-    private readonly byte _monitorCount;
+    private readonly bool _allowInteractiveConsolePin;
     private readonly byte _initialMonitorIndex;
     private readonly DeskInkOutputMode _initialOutputMode;
 
-    private CancellationTokenSource? _activeLanControlCts;
-    private IPAddress? _activeLanPeerAddress;
-    private long _lastLanActivityTimestamp;
+    private TcpListener? _lanControlListener;
+    private UdpClient? _lanInputListener;
+    private UdpClient? _lanDiscoveryListener;
+    private LanPairingIdentity? _lanIdentity;
+    private CancellationTokenSource? _lanRuntimeCts;
+    private Task[] _lanWorkers = [];
+    private bool _lanEnabled;
+    private bool _hostRunning;
+    private CancellationToken _hostRunToken;
+    private IReadOnlyList<string> _lanAddresses = [];
     private CancellationTokenSource? _activeUsbControlCts;
 
     private CoordinateMappingSettings _mappingSettings;
     private SurfaceSize? _tabletSurface;
+    private long _lanRevocationGeneration;
     private long _usbControlSession;
     private long _usbInputSession;
     private long _lanControlSession;
@@ -60,6 +71,7 @@ public sealed class DeskInkHost : IAsyncDisposable
     private int _statusMonitorIndex;
     private int _statusOutputMode;
     private string? _lanError;
+    private string? _connectedLanClientName;
     private string _adbStatus;
     private string? _lastError;
 
@@ -72,25 +84,30 @@ public sealed class DeskInkHost : IAsyncDisposable
         CoordinateMappingSettings? initialMapping = null,
         bool persistSettings = false,
         bool tolerateLanInitError = false,
-        string? initialWarning = null)
+        string? initialWarning = null,
+        bool startLanPairing = false,
+        bool allowInteractiveConsolePin = false)
     {
+        if (startLanPairing && !enableLan)
+            throw new ArgumentException("LAN pairing requires LAN to be enabled.", nameof(startLanPairing));
+
         _mouseInput = mouseInput;
         _penInput = penInput;
         _overlay = overlay;
         _shortcutInput = shortcutInput;
         _persistSettings = persistSettings;
-        _lanRequested = enableLan;
+        _allowInteractiveConsolePin = allowInteractiveConsolePin;
+        _trustedLanClients = new LanTrustedClientStore(
+            Path.Combine(HostSettingsStore.SettingsDirectory, "trusted-lan-clients.json"));
+        _lanAuthenticator = new LanPairingAuthenticator(_trustedLanClients);
         _mappingSettings = initialMapping is { IsValid: true } valid ? valid : CoordinateMappingSettings.Default;
-        _lanAddresses = enableLan ? DiscoverLocalIpv4Addresses() : [];
         _adbStatus = "Aguardando verificação USB/ADB...";
         _lastError = initialWarning;
-        _monitorCount = checked((byte)Math.Max(
-            1,
-            mouseInput?.MonitorCount ?? penInput?.MonitorCount ?? overlay?.MonitorCount ?? 1));
+        var initialMonitorCount = GetCurrentMonitorCount();
         _initialMonitorIndex = checked((byte)Math.Clamp(
             mouseInput?.MonitorIndex ?? penInput?.MonitorIndex ?? overlay?.MonitorIndex ?? 0,
             0,
-            _monitorCount - 1));
+            initialMonitorCount - 1));
         _initialOutputMode = mouseInput is not null
             ? DeskInkOutputMode.Mouse
             : penInput is not null
@@ -102,28 +119,12 @@ public sealed class DeskInkHost : IAsyncDisposable
 
         if (enableLan)
         {
-            try
-            {
-                _lanControlListener = new TcpListener(IPAddress.Any, DeskInkConstants.LanControlPort);
-                _lanInputListener = CreateUdpListener(DeskInkConstants.LanInputPort);
-                _lanDiscoveryListener = CreateUdpListener(DeskInkConstants.LanDiscoveryPort);
-                _lanIdentity = LanHostIdentityStore.LoadOrCreate();
-            }
-            catch (Exception exception) when (tolerateLanInitError)
-            {
-                _lanControlListener?.Stop();
-                _lanInputListener?.Dispose();
-                _lanDiscoveryListener?.Dispose();
-                _lanIdentity?.Dispose();
-                _lanControlListener = null;
-                _lanInputListener = null;
-                _lanDiscoveryListener = null;
-                _lanIdentity = null;
-                _lanError = $"LAN indisponível: {exception.Message}";
-                Console.Error.WriteLine($"LAN INIT WARNING {exception.GetType().Name}: {exception.Message}");
-            }
+            EnableLanInternal(tolerateLanInitError, startLanPairing);
         }
     }
+
+    private static byte GetCurrentMonitorCount() =>
+        checked((byte)Math.Clamp(Screen.AllScreens.Length, 1, byte.MaxValue));
 
     public HostStatusSnapshot GetStatusSnapshot()
     {
@@ -166,7 +167,8 @@ public sealed class DeskInkHost : IAsyncDisposable
             sessionId = lanControl;
         }
 
-        var monitorIndex = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+        var monitorCount = GetCurrentMonitorCount();
+        var monitorIndex = checked((byte)Math.Clamp(Volatile.Read(ref _statusMonitorIndex), 0, monitorCount - 1));
         CoordinateMappingSettings mapping;
         SurfaceSize? tabletSurface;
         lock (_mappingGate)
@@ -174,6 +176,25 @@ public sealed class DeskInkHost : IAsyncDisposable
             mapping = _mappingSettings;
             tabletSurface = _tabletSurface;
         }
+
+        bool lanEnabled;
+        string? lanIdentityCode;
+        IReadOnlyList<string> lanAddresses;
+        string? lanError;
+        lock (_lanLifecycleGate)
+        {
+            lanEnabled = _lanEnabled && _lanIdentity is not null && _lanError is null;
+            lanIdentityCode = lanEnabled ? _lanIdentity?.ComparisonCode : null;
+            lanAddresses = lanEnabled ? _lanAddresses : [];
+            lanError = _lanError;
+        }
+
+        var pairingWindow = lanEnabled
+            ? _lanAuthenticator.GetPairingWindowSnapshot()
+            : default;
+        int? pairingSecondsRemaining = pairingWindow is { IsOpen: true, ExpiresAtUtc: { } expiresAt }
+            ? Math.Max(0, (int)Math.Ceiling((expiresAt - DateTimeOffset.UtcNow).TotalSeconds))
+            : null;
 
         var monitorBounds = MouseInputController.GetMonitorBounds(monitorIndex);
         var activeRegion = mapping.MonitorRegion.ResolveWithin(monitorBounds);
@@ -186,15 +207,19 @@ public sealed class DeskInkHost : IAsyncDisposable
             effectiveTransport,
             sessionId == 0 ? null : sessionId,
             monitorIndex,
-            _monitorCount,
+            monitorCount,
             (DeskInkOutputMode)Volatile.Read(ref _statusOutputMode),
             Interlocked.Read(ref _statusFrames),
             Interlocked.Read(ref _statusSamples),
             lastInput == 0 ? null : Stopwatch.GetElapsedTime(lastInput).TotalMilliseconds,
-            _lanRequested && _lanIdentity is not null && _lanError is null,
-            _lanIdentity?.ComparisonCode,
-            _lanAddresses,
-            Volatile.Read(ref _lanError),
+            lanEnabled,
+            lanIdentityCode,
+            pairingWindow.IsOpen,
+            pairingSecondsRemaining,
+            _trustedLanClients.Count,
+            lanControl != 0 ? Volatile.Read(ref _connectedLanClientName) : null,
+            lanAddresses,
+            lanError,
             Volatile.Read(ref _adbStatus),
             Volatile.Read(ref _lastError),
             mapping,
@@ -202,6 +227,251 @@ public sealed class DeskInkHost : IAsyncDisposable
             effectiveDest,
             tabletSurface,
             _penInput is not null);
+    }
+
+    public bool TryGetActiveLanPairingPin(out string formattedPin, out int secondsRemaining)
+    {
+        bool lanEnabled;
+        lock (_lanLifecycleGate)
+        {
+            lanEnabled = _lanEnabled && _lanIdentity is not null && _lanError is null;
+        }
+        if (!lanEnabled)
+        {
+            formattedPin = string.Empty;
+            secondsRemaining = 0;
+            return false;
+        }
+        var window = _lanAuthenticator.GetPairingWindowSnapshot();
+        if (!window.IsOpen || string.IsNullOrWhiteSpace(window.FormattedPin) || window.ExpiresAtUtc is not { } expiresAt)
+        {
+            formattedPin = string.Empty;
+            secondsRemaining = 0;
+            return false;
+        }
+        formattedPin = window.FormattedPin;
+        secondsRemaining = Math.Max(0, (int)Math.Ceiling((expiresAt - DateTimeOffset.UtcNow).TotalSeconds));
+        return true;
+    }
+
+    public void EnableLan(bool startPairing = false) =>
+        EnableLanInternal(tolerateError: false, startPairing: startPairing);
+
+    public void DisableLan()
+    {
+        CancellationTokenSource? runtimeCts;
+        Task[] workers;
+        lock (_lanLifecycleGate)
+        {
+            if (!_lanEnabled && _lanControlListener is null && _lanInputListener is null &&
+                _lanDiscoveryListener is null && _lanRuntimeCts is null)
+            {
+                _lanError = null;
+                return;
+            }
+            _lanEnabled = false;
+            _lanAddresses = [];
+            _lanError = null;
+            runtimeCts = _lanRuntimeCts;
+            _lanRuntimeCts = null;
+            workers = _lanWorkers;
+            _lanWorkers = [];
+
+            if (runtimeCts is not null)
+            {
+                try { runtimeCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            try { _lanControlListener?.Stop(); } catch { }
+            try { _lanInputListener?.Dispose(); } catch { }
+            try { _lanDiscoveryListener?.Dispose(); } catch { }
+            _lanControlListener = null;
+            _lanInputListener = null;
+            _lanDiscoveryListener = null;
+        }
+
+        _lanAuthenticator.CancelPairingWindow();
+        _lanSessionArbiter.CancelActive();
+        Volatile.Write(ref _connectedLanClientName, null);
+
+        if (runtimeCts is not null)
+        {
+            if (workers.Length == 0)
+            {
+                runtimeCts.Dispose();
+            }
+            else
+            {
+                _ = Task.WhenAll(workers).ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                    runtimeCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+        Console.WriteLine("LAN DISABLED");
+    }
+
+    public LanPairingWindowSnapshot StartLanPairingWindow(TimeSpan? lifetime = null)
+    {
+        lock (_lanLifecycleGate)
+        {
+            if (!_lanEnabled || _lanIdentity is null)
+                throw new InvalidOperationException("Ative a LAN antes de gerar um PIN de pareamento.");
+        }
+        var window = _lanAuthenticator.StartPairingWindow(lifetime);
+        AnnouncePairingWindow(window);
+        return window;
+    }
+
+    public void CancelLanPairingWindow()
+    {
+        _lanAuthenticator.CancelPairingWindow();
+        Console.WriteLine("LAN PAIRING WINDOW CLOSED");
+    }
+
+    public void RevokeAllTrustedLanClients()
+    {
+        _trustedLanClients.RevokeAll();
+        Interlocked.Increment(ref _lanRevocationGeneration);
+        _lanAuthenticator.CancelPairingWindow();
+        _lanSessionArbiter.CancelActive();
+        Volatile.Write(ref _connectedLanClientName, null);
+        Console.WriteLine("LAN TRUSTED CLIENTS REVOKED");
+    }
+
+    private void AnnouncePairingWindow(LanPairingWindowSnapshot window)
+    {
+        Console.WriteLine($"LAN PAIRING WINDOW OPEN expires={window.ExpiresAtUtc:HH:mm:ss}Z");
+        if (_allowInteractiveConsolePin &&
+            !Console.IsOutputRedirected &&
+            !string.IsNullOrWhiteSpace(window.FormattedPin))
+        {
+            Console.WriteLine($"LAN PAIRING PIN (single-use, 2 min): {window.FormattedPin}");
+        }
+    }
+
+    private void EnableLanInternal(bool tolerateError, bool startPairing)
+    {
+        lock (_lanLifecycleGate)
+        {
+            if (_lanEnabled)
+            {
+                if (startPairing)
+                {
+                    var existingWindow = _lanAuthenticator.StartPairingWindow();
+                    AnnouncePairingWindow(existingWindow);
+                }
+                return;
+            }
+
+            TcpListener? controlListener = null;
+            UdpClient? inputListener = null;
+            UdpClient? discoveryListener = null;
+            try
+            {
+                controlListener = new TcpListener(IPAddress.Any, DeskInkConstants.LanControlPort);
+                controlListener.Start();
+                inputListener = CreateUdpListener(DeskInkConstants.LanInputPort);
+                discoveryListener = CreateUdpListener(DeskInkConstants.LanDiscoveryPort);
+                _lanIdentity ??= LanHostIdentityStore.LoadOrCreate();
+
+                _lanControlListener = controlListener;
+                _lanInputListener = inputListener;
+                _lanDiscoveryListener = discoveryListener;
+                _lanAddresses = DiscoverLocalIpv4Addresses();
+                _lanError = null;
+                _lanEnabled = true;
+
+                if (_hostRunning)
+                {
+                    StartLanWorkersLocked(_hostRunToken);
+                }
+
+                if (startPairing)
+                {
+                    var window = _lanAuthenticator.StartPairingWindow();
+                    AnnouncePairingWindow(window);
+                }
+            }
+            catch (Exception exception) when (tolerateError)
+            {
+                CleanupFailedLanInitLocked(controlListener, inputListener, discoveryListener);
+                _lanError = $"LAN indisponível: {exception.Message}";
+                Console.Error.WriteLine($"LAN INIT WARNING {exception.GetType().Name}: {exception.Message}");
+            }
+            catch
+            {
+                CleanupFailedLanInitLocked(controlListener, inputListener, discoveryListener);
+                throw;
+            }
+        }
+    }
+
+    private void CleanupFailedLanInitLocked(
+        TcpListener? controlListener,
+        UdpClient? inputListener,
+        UdpClient? discoveryListener)
+    {
+        if (_lanRuntimeCts is not null)
+        {
+            try { _lanRuntimeCts.Cancel(); } catch (ObjectDisposedException) { }
+            var workers = _lanWorkers;
+            var cts = _lanRuntimeCts;
+            _lanRuntimeCts = null;
+            _lanWorkers = [];
+            if (workers.Length == 0)
+            {
+                cts.Dispose();
+            }
+            else
+            {
+                _ = Task.WhenAll(workers).ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                    cts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+        try { controlListener?.Stop(); } catch { }
+        try { inputListener?.Dispose(); } catch { }
+        try { discoveryListener?.Dispose(); } catch { }
+        _lanControlListener = null;
+        _lanInputListener = null;
+        _lanDiscoveryListener = null;
+        _lanAddresses = [];
+        _lanEnabled = false;
+    }
+
+    private void StartLanWorkersLocked(CancellationToken hostToken)
+    {
+        if (!_lanEnabled || _lanControlListener is null || _lanInputListener is null ||
+            _lanDiscoveryListener is null || _lanIdentity is null || _lanRuntimeCts is not null)
+        {
+            return;
+        }
+
+        var controlListener = _lanControlListener;
+        var inputListener = _lanInputListener;
+        var discoveryListener = _lanDiscoveryListener;
+        var identity = _lanIdentity;
+
+        Console.WriteLine($"LAN pairing:      0.0.0.0:{DeskInkConstants.LanControlPort}/TCP TLS (mutual auth)");
+        Console.WriteLine($"LAN input:        0.0.0.0:{DeskInkConstants.LanInputPort}/UDP authenticated");
+        Console.WriteLine($"LAN discovery:    0.0.0.0:{DeskInkConstants.LanDiscoveryPort}/UDP");
+        Console.WriteLine($"LAN HOST ID:      {identity.ComparisonCode}");
+        Console.WriteLine($"LAN FINGERPRINT:  {identity.CertificateFingerprint}");
+        Console.WriteLine($"LAN TRUSTED:      {_trustedLanClients.Count} paired device(s)");
+
+        var lanCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+        _lanRuntimeCts = lanCts;
+        _lanWorkers =
+        [
+            AcceptLanControlClientsAsync(controlListener, identity, lanCts.Token),
+            ReceiveLanInputAsync(inputListener, lanCts.Token),
+            ReceiveLanDiscoveryAsync(discoveryListener, identity, lanCts.Token),
+        ];
     }
 
     public Task<string> ConfigureAdbUsbAsync() => Task.Run(() =>
@@ -239,7 +509,7 @@ public sealed class DeskInkHost : IAsyncDisposable
 
     public void SelectMonitorFromHost(byte monitorIndex)
     {
-        var count = Math.Max(1, MouseInputController.DescribeMonitors().Count);
+        var count = GetCurrentMonitorCount();
         if (monitorIndex >= count)
             throw new ArgumentOutOfRangeException(nameof(monitorIndex), "Monitor selecionado não existe.");
 
@@ -339,7 +609,7 @@ public sealed class DeskInkHost : IAsyncDisposable
         Interlocked.Add(ref _statusSamples, samples);
         var now = Stopwatch.GetTimestamp();
         Interlocked.Exchange(ref _lastInputTimestamp, now);
-        if (transport == "LAN") Interlocked.Exchange(ref _lastLanActivityTimestamp, now);
+        if (transport == "LAN") _lanSessionArbiter.RecordActivity();
         Volatile.Write(
             ref _statusTransport,
             (int)(transport == "USB" ? HostTransportKind.UsbAdb : HostTransportKind.Lan));
@@ -353,24 +623,18 @@ public sealed class DeskInkHost : IAsyncDisposable
         Console.WriteLine($"Control listener: 127.0.0.1:{DeskInkConstants.ControlPort}");
         Console.WriteLine($"Input listener:   127.0.0.1:{DeskInkConstants.InputPort}");
 
+        lock (_lanLifecycleGate)
+        {
+            _hostRunToken = linked.Token;
+            _hostRunning = true;
+            StartLanWorkersLocked(linked.Token);
+        }
+
         var workers = new List<Task>
         {
             AcceptControlClientsAsync(linked.Token),
             AcceptInputClientsAsync(linked.Token),
         };
-        if (_lanControlListener is not null && _lanInputListener is not null &&
-            _lanDiscoveryListener is not null && _lanIdentity is not null)
-        {
-            _lanControlListener.Start();
-            Console.WriteLine($"LAN pairing:      0.0.0.0:{DeskInkConstants.LanControlPort}/TCP TLS");
-            Console.WriteLine($"LAN input:        0.0.0.0:{DeskInkConstants.LanInputPort}/UDP authenticated");
-            Console.WriteLine($"LAN discovery:    0.0.0.0:{DeskInkConstants.LanDiscoveryPort}/UDP");
-            Console.WriteLine($"LAN PAIR CODE:    {_lanIdentity.ComparisonCode}");
-            Console.WriteLine($"LAN FINGERPRINT:  {_lanIdentity.CertificateFingerprint}");
-            workers.Add(AcceptLanControlClientsAsync(linked.Token));
-            workers.Add(ReceiveLanInputAsync(linked.Token));
-            workers.Add(ReceiveLanDiscoveryAsync(linked.Token));
-        }
 
         try
         {
@@ -380,20 +644,36 @@ public sealed class DeskInkHost : IAsyncDisposable
         {
             // Expected shutdown path.
         }
+        finally
+        {
+            Task[] lanWorkers;
+            lock (_lanLifecycleGate)
+            {
+                _hostRunning = false;
+                lanWorkers = _lanWorkers;
+            }
+            if (lanWorkers.Length > 0)
+            {
+                try { await Task.WhenAll(lanWorkers).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+            }
+        }
     }
 
     public ValueTask DisposeAsync()
     {
         _shutdown.Cancel();
         CancelTrackedConnection(_usbConnectionGate, ref _activeUsbControlCts);
-        CancelTrackedConnection(_lanConnectionGate, ref _activeLanControlCts);
+        DisableLan();
         _controlListener.Stop();
         _inputListener.Stop();
-        _lanControlListener?.Stop();
-        _lanInputListener?.Dispose();
-        _lanDiscoveryListener?.Dispose();
-        _lanIdentity?.Dispose();
-        _lanPairingGate.Dispose();
+        lock (_lanLifecycleGate)
+        {
+            _lanIdentity?.Dispose();
+            _lanIdentity = null;
+        }
+        _lanAuthenticator.Dispose();
+        _lanSessionGate.Dispose();
         _shutdown.Dispose();
         return ValueTask.CompletedTask;
     }
@@ -448,16 +728,38 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
     }
 
-    private async Task AcceptLanControlClientsAsync(CancellationToken cancellationToken)
+    private async Task AcceptLanControlClientsAsync(
+        TcpListener listener,
+        LanPairingIdentity identity,
+        CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                var client = await _lanControlListener!.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-                _ = HandleLanControlClientAsync(client, cancellationToken);
+                var client = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    client.Dispose();
+                    break;
+                }
+                CancellationTokenSource sessionCts;
+                try
+                {
+                    sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                }
+                catch (ObjectDisposedException)
+                {
+                    client.Dispose();
+                    break;
+                }
+                _ = HandleLanControlClientAsync(client, identity, sessionCts);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
             {
                 break;
             }
@@ -473,82 +775,126 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
     }
 
-    private async Task HandleLanControlClientAsync(TcpClient client, CancellationToken cancellationToken)
+    private async Task HandleLanControlClientAsync(
+        TcpClient client,
+        LanPairingIdentity identity,
+        CancellationTokenSource sessionCts)
     {
         using var ownedClient = client;
-        var remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-        var acquired = await _lanPairingGate.WaitAsync(0, cancellationToken).ConfigureAwait(false);
-        if (!acquired)
-        {
-            var canSupersede = false;
-            lock (_lanConnectionGate)
-            {
-                var lastActivity = Interlocked.Read(ref _lastLanActivityTimestamp);
-                var stale = lastActivity == 0 ||
-                    Stopwatch.GetElapsedTime(lastActivity).TotalSeconds >= LanStaleSessionSeconds;
-                var samePeer = remoteAddress is not null &&
-                    _activeLanPeerAddress is not null &&
-                    remoteAddress.Equals(_activeLanPeerAddress);
-                if (_activeLanControlCts is not null && (samePeer || stale))
-                {
-                    canSupersede = true;
-                    try { _activeLanControlCts.Cancel(); } catch (ObjectDisposedException) { }
-                }
-            }
-
-            var waitTimeoutMs = canSupersede ? 2_500 : 500;
-            acquired = await _lanPairingGate.WaitAsync(waitTimeoutMs, cancellationToken).ConfigureAwait(false);
-            if (!acquired)
-            {
-                Console.Error.WriteLine("LAN PAIR REJECTED: another pairing/control connection is active");
-                return;
-            }
-        }
-
-        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        lock (_lanConnectionGate)
-        {
-            _activeLanControlCts = sessionCts;
-            _activeLanPeerAddress = remoteAddress;
-            Interlocked.Exchange(ref _lastLanActivityTimestamp, Stopwatch.GetTimestamp());
-        }
-
+        using var ownedSessionCts = sessionCts;
+        LanPreAuthRateLimiter.LanPreAuthLease? preAuthLease = null;
+        var holdingSessionGate = false;
         HostSession? session = null;
         using var writeGate = new SemaphoreSlim(1, 1);
+
         try
         {
+            var remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            if (!_lanPreAuthLimiter.TryAcquire(remoteAddress, out preAuthLease))
+            {
+                Console.Error.WriteLine(
+                    $"LAN AUTH REJECTED: pre-auth concurrency limit reached peer={client.Client.RemoteEndPoint}");
+                return;
+            }
+
             client.NoDelay = true;
             ConfigureKeepAlive(client.Client);
             using var tls = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
 
+            LanPairConfirmMessage confirm;
+            LanAuthResult authResult;
+            long revocationGenBeforeAuth;
             using (var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token))
             {
                 handshakeTimeout.CancelAfter(LanHandshakeTimeoutMs);
                 await tls.AuthenticateAsServerAsync(
                     new SslServerAuthenticationOptions
                     {
-                        ServerCertificate = _lanIdentity!.Certificate,
+                        ServerCertificate = identity.Certificate,
                         ClientCertificateRequired = false,
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     },
                     handshakeTimeout.Token).ConfigureAwait(false);
 
-                var fingerprint = Convert.FromHexString(_lanIdentity.CertificateFingerprint);
+                var fingerprint = Convert.FromHexString(identity.CertificateFingerprint);
+                var serverNonce = LanPairingAuthProtocol.CreateServerNonce();
+                var challengeFlags = _lanAuthenticator.GetPairingWindowSnapshot().IsOpen
+                    ? LanPairChallengeFlags.PairingWindowOpen
+                    : LanPairChallengeFlags.None;
+
                 await FramedStream.WriteAsync(
                     tls,
-                    ControlProtocolV1.EncodeLanPairChallenge(fingerprint),
+                    ControlProtocolV1.EncodeLanPairChallenge(fingerprint, serverNonce, challengeFlags),
                     handshakeTimeout.Token).ConfigureAwait(false);
+
                 var confirmFrame = await FramedStream.ReadAsync(
                     tls,
                     DeskInkConstants.MaximumControlFrameBytes,
                     handshakeTimeout.Token).ConfigureAwait(false)
-                    ?? throw new EndOfStreamException("LAN pairing ended before confirmation");
-                var confirmedFingerprint = ControlProtocolV1.DecodeLanPairConfirm(confirmFrame);
-                if (!CryptographicOperations.FixedTimeEquals(fingerprint, confirmedFingerprint))
-                    throw new ProtocolException("LAN certificate confirmation mismatch");
+                    ?? throw new EndOfStreamException("LAN authentication ended before confirmation");
+                confirm = ControlProtocolV1.DecodeLanPairConfirm(confirmFrame);
+                revocationGenBeforeAuth = Interlocked.Read(ref _lanRevocationGeneration);
+                authResult = _lanAuthenticator.Authenticate(fingerprint, serverNonce, confirm);
 
-                var secret = _lanIdentity.CreateSessionSecret();
-                var currentMonitor = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+                if (!authResult.Authenticated)
+                {
+                    var rejectReason = authResult.RejectReason ?? LanPairRejectReason.InvalidSignature;
+                    await TryWriteLanRejectAsync(tls, rejectReason, handshakeTimeout.Token).ConfigureAwait(false);
+                    Console.Error.WriteLine(
+                        $"LAN AUTH REJECTED reason={rejectReason} peer={client.Client.RemoteEndPoint}");
+                    return;
+                }
+            }
+
+            // Release pre-auth concurrency slot before taking the active session slot.
+            preAuthLease?.Dispose();
+            preAuthLease = null;
+
+            holdingSessionGate = await _lanSessionGate.WaitAsync(0, sessionCts.Token).ConfigureAwait(false);
+            if (!holdingSessionGate)
+            {
+                if (!_lanSessionArbiter.TryRequestTakeover(authResult))
+                {
+                    await TryWriteLanRejectWithTimeoutAsync(tls, LanPairRejectReason.HostBusy, sessionCts.Token)
+                        .ConfigureAwait(false);
+                    Console.Error.WriteLine(
+                        $"LAN SESSION REJECTED reason=HostBusy client={authResult.ClientName}");
+                    return;
+                }
+
+                holdingSessionGate = await _lanSessionGate.WaitAsync(2_500, sessionCts.Token).ConfigureAwait(false);
+                if (!holdingSessionGate)
+                {
+                    await TryWriteLanRejectWithTimeoutAsync(tls, LanPairRejectReason.HostBusy, sessionCts.Token)
+                        .ConfigureAwait(false);
+                    Console.Error.WriteLine("LAN SESSION REJECTED: previous session did not release in time");
+                    return;
+                }
+            }
+
+            // Re-verify client trust after acquiring session gate in case RevokeAllTrustedLanClients raced.
+            if (Interlocked.Read(ref _lanRevocationGeneration) != revocationGenBeforeAuth ||
+                !_trustedLanClients.TryGetTrusted(confirm.ClientPublicKeySpki, out _))
+            {
+                await TryWriteLanRejectWithTimeoutAsync(tls, LanPairRejectReason.PairingRequired, sessionCts.Token)
+                    .ConfigureAwait(false);
+                Console.Error.WriteLine(
+                    $"LAN SESSION REJECTED reason=RevokedDuringHandshake peer={client.Client.RemoteEndPoint}");
+                return;
+            }
+
+            _lanSessionArbiter.Activate(authResult.ClientKeyFingerprintHex!, sessionCts);
+            Volatile.Write(ref _connectedLanClientName, authResult.ClientName);
+
+            using (var ackTimeout = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token))
+            {
+                ackTimeout.CancelAfter(LanHandshakeTimeoutMs);
+                var secret = identity.CreateSessionSecret();
+                var monitorCount = GetCurrentMonitorCount();
+                var currentMonitor = checked((byte)Math.Clamp(
+                    Volatile.Read(ref _statusMonitorIndex),
+                    0,
+                    monitorCount - 1));
                 session = _sessions.CreateLan(secret, currentMonitor, _initialOutputMode);
                 session.AttachControlWriter(async (payload, token) =>
                 {
@@ -567,21 +913,22 @@ public sealed class DeskInkHost : IAsyncDisposable
                 var ack = ControlProtocolV1.EncodeLanPairAck(new LanPairAckMessage(
                     session.SessionId,
                     secret,
-                    _monitorCount,
+                    monitorCount,
                     currentMonitor,
                     DeskInkConstants.LanInputPort));
-                await session.TrySendControlAsync(ack, handshakeTimeout.Token).ConfigureAwait(false);
+                await session.TrySendControlAsync(ack, ackTimeout.Token).ConfigureAwait(false);
             }
 
             Console.WriteLine(
-                $"LAN CONTROL READY session={session.SessionId:X16} peer={client.Client.RemoteEndPoint}");
+                $"LAN CONTROL READY session={session.SessionId:X16} peer={client.Client.RemoteEndPoint} " +
+                $"client={authResult.ClientName} newlyPaired={authResult.NewlyPaired}");
 
             while (await FramedStream.ReadAsync(
                 tls,
                 DeskInkConstants.MaximumControlFrameBytes,
                 sessionCts.Token).ConfigureAwait(false) is { } controlFrame)
             {
-                Interlocked.Exchange(ref _lastLanActivityTimestamp, Stopwatch.GetTimestamp());
+                _lanSessionArbiter.RecordActivity();
                 var outcome = ApplyControlFrame(session, controlFrame);
                 if (outcome.CloseConnection) break;
                 if (outcome.Response is { } response)
@@ -597,27 +944,53 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
         finally
         {
-            lock (_lanConnectionGate)
+            if (holdingSessionGate)
             {
-                if (ReferenceEquals(_activeLanControlCts, sessionCts))
+                _lanSessionArbiter.Deactivate(sessionCts);
+                Volatile.Write(ref _connectedLanClientName, null);
+                if (session is not null)
                 {
-                    _activeLanControlCts = null;
-                    _activeLanPeerAddress = null;
+                    session.DetachControlWriter();
+                    _sessions.Remove(session.SessionId);
+                    ClearSession(ref _lanControlSession, session.SessionId);
+                    CryptographicOperations.ZeroMemory(session.LanSessionSecret!);
+                    Console.WriteLine($"LAN CONTROL CLOSED session={session.SessionId:X16}");
                 }
+                _lanSessionGate.Release();
             }
-            if (session is not null)
-            {
-                session.DetachControlWriter();
-                _sessions.Remove(session.SessionId);
-                ClearSession(ref _lanControlSession, session.SessionId);
-                CryptographicOperations.ZeroMemory(session.LanSessionSecret!);
-                Console.WriteLine($"LAN CONTROL CLOSED session={session.SessionId:X16}");
-            }
-            _lanPairingGate.Release();
+            preAuthLease?.Dispose();
         }
     }
 
-    private async Task ReceiveLanInputAsync(CancellationToken cancellationToken)
+    private static async Task TryWriteLanRejectWithTimeoutAsync(
+        SslStream tls,
+        LanPairRejectReason reason,
+        CancellationToken cancellationToken)
+    {
+        using var rejectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        rejectTimeout.CancelAfter(LanRejectWriteTimeoutMs);
+        await TryWriteLanRejectAsync(tls, reason, rejectTimeout.Token).ConfigureAwait(false);
+    }
+
+    private static async Task TryWriteLanRejectAsync(
+        SslStream tls,
+        LanPairRejectReason reason,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await FramedStream.WriteAsync(
+                tls,
+                ControlProtocolV1.EncodeLanPairReject(reason),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Peer may have already closed the socket.
+        }
+    }
+
+    private async Task ReceiveLanInputAsync(UdpClient udpListener, CancellationToken cancellationToken)
     {
         const int watchdogMilliseconds = 750;
         var pipeline = new InputPipeline(this, "LAN");
@@ -638,7 +1011,7 @@ public sealed class DeskInkHost : IAsyncDisposable
                     receiveTimeout.CancelAfter(watchdogMilliseconds);
                     try
                     {
-                        datagram = await _lanInputListener!.ReceiveAsync(receiveTimeout.Token).ConfigureAwait(false);
+                        datagram = await udpListener.ReceiveAsync(receiveTimeout.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -650,6 +1023,14 @@ public sealed class DeskInkHost : IAsyncDisposable
                             Console.Error.WriteLine("LAN INPUT WATCHDOG: outputs released; waiting for a neutral sample");
                         }
                         continue;
+                    }
+                    catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (SocketException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
                     }
                     catch (SocketException exception) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -719,6 +1100,9 @@ public sealed class DeskInkHost : IAsyncDisposable
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
         finally
         {
             pipeline.ReleaseAll();
@@ -726,26 +1110,37 @@ public sealed class DeskInkHost : IAsyncDisposable
         }
     }
 
-    private async Task ReceiveLanDiscoveryAsync(CancellationToken cancellationToken)
+    private async Task ReceiveLanDiscoveryAsync(
+        UdpClient discoveryListener,
+        LanPairingIdentity identity,
+        CancellationToken cancellationToken)
     {
-        var fingerprint = Convert.FromHexString(_lanIdentity!.CertificateFingerprint);
+        var fingerprint = Convert.FromHexString(identity.CertificateFingerprint);
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                var request = await _lanDiscoveryListener!.ReceiveAsync(cancellationToken).ConfigureAwait(false);
+                var request = await discoveryListener.ReceiveAsync(cancellationToken).ConfigureAwait(false);
                 var nonce = LanDiscoveryProtocol.DecodeQuery(request.Buffer);
                 var reply = LanDiscoveryProtocol.EncodeReply(new LanDiscoveryReply(
                     nonce,
                     DeskInkConstants.LanControlPort,
                     fingerprint,
                     Environment.MachineName));
-                await _lanDiscoveryListener.SendAsync(reply, request.RemoteEndPoint, cancellationToken)
+                await discoveryListener.SendAsync(reply, request.RemoteEndPoint, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (ProtocolException)
             {
                 // Discovery is unauthenticated; silently ignore malformed broadcast traffic.
+            }
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (SocketException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
             }
             catch (SocketException exception) when (!cancellationToken.IsCancellationRequested)
             {
@@ -790,7 +1185,11 @@ public sealed class DeskInkHost : IAsyncDisposable
                 _activeUsbControlCts = sessionCts;
             }
 
-            var currentMonitor = checked((byte)Volatile.Read(ref _statusMonitorIndex));
+            var monitorCount = GetCurrentMonitorCount();
+            var currentMonitor = checked((byte)Math.Clamp(
+                Volatile.Read(ref _statusMonitorIndex),
+                0,
+                monitorCount - 1));
             session = _sessions.Create(hello.ClientNonce, currentMonitor, _initialOutputMode);
             session.AttachControlWriter(async (payload, token) =>
             {
@@ -810,7 +1209,7 @@ public sealed class DeskInkHost : IAsyncDisposable
                 new HelloAckMessage(
                     session.SessionId,
                     session.InputBindToken,
-                    _monitorCount,
+                    monitorCount,
                     currentMonitor));
             await session.TrySendControlAsync(ack, sessionCts.Token).ConfigureAwait(false);
             Console.WriteLine($"CONTROL READY session={session.SessionId:X16}");
@@ -963,7 +1362,7 @@ public sealed class DeskInkHost : IAsyncDisposable
             case ControlMessageType.SetMonitor:
                 var monitor = ControlProtocolV1.DecodeSetMonitor(controlFrame);
                 EnsureSession(monitor.SessionId, session.SessionId);
-                var currentMonitorCount = Math.Max(1, MouseInputController.DescribeMonitors().Count);
+                var currentMonitorCount = GetCurrentMonitorCount();
                 if (monitor.MonitorIndex >= currentMonitorCount)
                     throw new ProtocolException($"Monitor index {monitor.MonitorIndex} is unavailable");
                 session.MonitorIndex = monitor.MonitorIndex;

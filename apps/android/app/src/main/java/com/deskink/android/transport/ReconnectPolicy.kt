@@ -40,7 +40,12 @@ class ReconnectPolicy(
             if (message.isNullOrBlank()) return false
             val normalized = message.lowercase()
             return normalized.contains("código de pareamento") ||
-                normalized.contains("identidade do pc mudou") ||
+                normalized.contains("pin de pareamento") ||
+                normalized.contains("pin inválido") ||
+                normalized.contains("dispositivo não pareado") ||
+                normalized.contains("muitas tentativas") ||
+                normalized.contains("assinatura criptográfica") ||
+                normalized.contains("identidade do pc") ||
                 normalized.contains("digite o ip do pc") ||
                 normalized.contains("fingerprint tls")
         }

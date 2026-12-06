@@ -28,10 +28,14 @@ class ReconnectPolicyTest {
     @Test
     fun distinguishesPermanentPairingErrorsFromTransientDrops() {
         assertTrue(ReconnectPolicy.isPermanentPairingError("Código de pareamento não confere"))
-        assertTrue(ReconnectPolicy.isPermanentPairingError("Identidade do PC mudou; confira um novo código"))
+        assertTrue(ReconnectPolicy.isPermanentPairingError("PIN inválido ou expirado; gere um novo PIN no PC"))
+        assertTrue(ReconnectPolicy.isPermanentPairingError("Dispositivo não pareado neste PC; gere um PIN no PC e digite-o aqui"))
+        assertTrue(ReconnectPolicy.isPermanentPairingError("Muitas tentativas de PIN incorretas; gere um novo PIN no PC"))
+        assertTrue(ReconnectPolicy.isPermanentPairingError("Identidade do PC mudou; gere um novo PIN no PC"))
         assertTrue(ReconnectPolicy.isPermanentPairingError("Digite o IP do PC"))
         assertFalse(ReconnectPolicy.isPermanentPairingError("Conexão encerrada pelo PC"))
         assertFalse(ReconnectPolicy.isPermanentPairingError("Tempo esgotado na LAN"))
+        assertFalse(ReconnectPolicy.isPermanentPairingError("Outro dispositivo já está conectado na LAN deste PC"))
         assertFalse(ReconnectPolicy.isPermanentPairingError(null))
     }
 

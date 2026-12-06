@@ -125,31 +125,63 @@ tag é verificada em tempo constante antes do decode do frame. Session ID,
 sequence, timestamp, limites e versão continuam no header lógico compartilhado
 com USB. Datagramas truncados, alterados ou com chave errada são rejeitados.
 
-O host abre LAN apenas com `--enable-lan`: `27185/TCP` para controle TLS e
-`27186/UDP` para input. Ele cria um certificado ECDSA P-256 efêmero e exibe o
-fingerprint SHA-256 e o código de comparação `XXXX-XXXX`. O Android conecta por
-TLS, confirma que o certificado, o desafio e o código digitado representam o
-mesmo fingerprint e somente então envia `LAN_PAIR_CONFIRM`. `LAN_PAIR_ACK`, ainda
-dentro do TLS, entrega `sessionId`, segredo aleatório de 32 bytes, monitores e a
-porta UDP. O segredo nunca é derivado do código curto.
+O host mantém LAN **desativada por padrão** (inclusive no modo GUI); apenas
+USB/ADB em `127.0.0.1:27183-27184` inicia automaticamente. A LAN só é aberta
+com opt-in explícito (`--enable-lan` na CLI ou botão **Ativar LAN** na interface):
+`27185/TCP` para controle TLS 1.2/1.3, `27186/UDP` para input autenticado e
+`27187/UDP` para discovery.
+
+### Autenticação mútua LAN (v2)
+
+Apenas ecoar o fingerprint público do certificado do host **nunca** é aceito.
+Todo handshake TLS em `27185/TCP` exige autenticação criptográfica mútua:
+
+1. **Desafio do host (`LAN_PAIR_CHALLENGE`, `0x30`, `sessionId=0`, 65 bytes):**
+   `hostCertFingerprint[32] || serverNonce[32] || challengeFlags[1]`
+   (`serverNonce` é aleatório de 32 bytes não-nulo por conexão; bit 0 de
+   `challengeFlags` indica se há janela de pareamento ativa).
+2. **Identidade persistente do cliente:** o Android gera e mantém uma chave
+   privada ECDSA P-256 (`secp256r1`) no `AndroidKeyStore` e envia sua chave
+   pública X.509 `SubjectPublicKeyInfo` (SPKI DER).
+3. **Confirmação assinada (`LAN_PAIR_CONFIRM`, `0x31`, `sessionId=0`):**
+   `hostCertFingerprint[32] || authMode[1] || reserved(0)[1] || pinProof[32] || pubLen(u16) || sigLen(u16) || nameLen(u16) || clientPublicKeySpki || signatureDer || clientNameUtf8`.
+   - `authMode = 0x00` (*Reconnect*): `pinProof` deve ser 32 bytes zero; o host
+     aceita **somente** se a chave pública do cliente já estiver salva em
+     `trusted-lan-clients.json` (sem auto-pareamento cego).
+   - `authMode = 0x01` (*PairWithPin*): exige janela de pareamento aberta
+     explicitamente no host (botão **Gerar PIN** ou `--enable-lan --pair-lan`),
+     que gera um PIN aleatório de uso único (`XXXX-XXXX`, 8 caracteres no
+     alfabeto Base32 sem ambiguidade, 40 bits de entropia, TTL de 2 minutos,
+     invalidado após 5 tentativas erradas). O cliente deriva
+     `pinProof = PBKDF2-HMAC-SHA256(pinNormalizado, SHA-256("DeskInk-LAN-Pair-PIN-v2" || hostCertFingerprint || serverNonce || clientPublicKeySpki), 60000, 32)`,
+     vinculando o PIN ao certificado TLS do host, ao nonce fresco e à chave do
+     cliente. O host compara em tempo constante (`FixedTimeEquals`), consome e
+     apaga o PIN imediatamente ao aprovar, e persiste a chave pública do cliente.
+   - Em ambos os modos, o cliente assina com ECDSA P-256 (`SHA256withECDSA`,
+     ASN.1 DER) o transcript
+     `"DeskInk-LAN-Auth-v2" || hostCertFingerprint || serverNonce || authMode || pinProof || u16(pubLen) || clientPublicKeySpki || u16(nameLen) || clientNameUtf8`.
+4. **Resposta do host:**
+   - Sucesso (`LAN_PAIR_ACK`, `0x32`): entrega `sessionId`, `sessionSecret`
+     aleatório de 32 bytes, contagem ao vivo de monitores, monitor ativo e porta UDP.
+   - Rejeição (`LAN_PAIR_REJECT`, `0x33`, 2 bytes: `reasonCode u8 + reserved 0`):
+     `1=PairingRequired`, `2=InvalidOrExpiredPin`, `3=RateLimited`,
+     `4=InvalidSignature`, `5=HostBusy`.
+5. **Proteção contra sequestro de sessão:** a autenticação mútua ocorre antes de
+   disputar a sessão LAN ativa. Um peer não autenticado **nunca** pode encerrar
+   ou substituir uma sessão ativa, independentemente do tempo de inatividade.
 
 Depois do primeiro datagrama autenticado, o host fixa o endpoint UDP da sessão.
 Duplicatas e pacotes antigos são descartados. Se nenhum frame válido chegar por
 750 ms, o host libera caneta/botões e exige uma amostra sem contato antes de
 reativar o input, impedindo um DOWN atrasado de ressuscitar.
 
-Discovery usa `27187/UDP`: o Android transmite uma query com nonce aleatório e o
-host responde diretamente ao remetente com o nonce, nome, porta de controle e
-fingerprint público. A resposta não contém segredo e não autentica o host; ela
-serve apenas para localizar e exibir o código que o usuário compara. A confiança
-continua sendo estabelecida somente pelo certificado TLS confirmado.
-
-Após o primeiro pareamento, o host mantém sua identidade no certificate store
-`CurrentUser/My` do Windows e o Android persiste somente o fingerprint público.
-Uma resposta de discovery com o mesmo fingerprint pode reconectar sem código;
-qualquer mudança de identidade bloqueia o pin e exige nova comparação manual.
-O `sessionSecret` não é persistido nem derivado do certificado: cada handshake
-TLS entrega um segredo UDP aleatório novo.
+Discovery usa `27187/UDP` (apenas quando LAN está ativada): o Android transmite
+uma query com nonce aleatório e o host responde diretamente ao remetente com o
+nonce, nome, porta de controle e fingerprint público. A resposta não contém
+segredo nem PIN de pareamento; ela serve apenas para localizar o host e exibir o
+ID público (`XXXX-XXXX`) para conferência visual. O `sessionSecret` nunca é
+persistido nem derivado do certificado ou do PIN: cada handshake TLS autenticado
+entrega um segredo UDP aleatório novo.
 
 ## Segurança
 

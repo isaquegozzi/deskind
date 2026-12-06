@@ -1,6 +1,8 @@
 package com.deskink.android.transport
 
 import com.deskink.android.protocol.ControlProtocolV1
+import com.deskink.android.protocol.LanPairConfirm
+import com.deskink.android.protocol.ProtocolException
 import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -16,16 +18,22 @@ import javax.net.ssl.X509TrustManager
 
 class LanTransport(
     private val host: String,
-    comparisonCode: String? = null,
+    pairingPin: String? = null,
     trustedFingerprint: String? = null,
+    expectedHostFingerprint: String? = null,
+    private val clientIdentity: LanClientIdentity = SoftwareLanClientIdentity.generate(),
+    private val clientName: String = "Android Tablet",
     private val controlPort: Int = 27185,
 ) : InputTransport {
+    // Strict lock hierarchy: lifecycleGate -> controlWriteGate (inputWriteGate is a leaf lock).
+    // Never acquire lifecycleGate while holding controlWriteGate or inputWriteGate.
     private val lifecycleGate = Any()
     private val controlWriteGate = Any()
     private val inputWriteGate = Any()
     private val connectionGeneration = AtomicLong(0)
-    private val expectedCode = comparisonCode?.trim()?.uppercase().orEmpty()
+    private val rawPairingPin = pairingPin?.trim().orEmpty()
     private val trustedFingerprint = trustedFingerprint?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+    private val expectedHostFingerprint = expectedHostFingerprint?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
     @Volatile private var controlSocket: SSLSocket? = null
     @Volatile private var inputSocket: DatagramSocket? = null
     @Volatile private var sessionSecret: ByteArray? = null
@@ -51,10 +59,21 @@ class LanTransport(
             val generation = connectionGeneration.incrementAndGet()
             disconnectLocked()
             require(host.isNotBlank()) { "Digite o IP do PC" }
+            val normalizedPin = if (rawPairingPin.isNotEmpty()) {
+                LanPairingAuthProtocol.normalizePin(rawPairingPin)
+            } else {
+                null
+            }
             require(
-                CODE_PATTERN.matches(expectedCode) ||
+                normalizedPin != null ||
                     trustedFingerprint?.matches(FINGERPRINT_PATTERN) == true,
-            ) { "Digite o código de pareamento ou use um PC já confiável" }
+            ) { "Digite o PIN de pareamento exibido no PC ou reconecte a um PC já pareado" }
+            if (expectedHostFingerprint != null) {
+                require(expectedHostFingerprint.matches(FINGERPRINT_PATTERN)) {
+                    "Fingerprint esperado do PC é inválido"
+                }
+            }
+
             state = TransportState.CONNECTING
             lastError = null
             var rawSocket: Socket? = null
@@ -84,29 +103,75 @@ class LanTransport(
 
                 val certificateFingerprint = MessageDigest.getInstance("SHA-256")
                     .digest((tls.session.peerCertificates.first() as X509Certificate).encoded)
-                val challengeFingerprint = ControlProtocolV1.decodeLanPairChallenge(
+                val challenge = ControlProtocolV1.decodeLanPairChallenge(
                     TcpFraming.read(tls.inputStream, MAXIMUM_CONTROL_FRAME_BYTES),
                 )
-                check(MessageDigest.isEqual(certificateFingerprint, challengeFingerprint)) {
+                check(MessageDigest.isEqual(certificateFingerprint, challenge.certificateFingerprint)) {
                     "Fingerprint TLS não corresponde ao desafio do host"
                 }
-                if (trustedFingerprint != null && expectedCode.isEmpty()) {
-                    check(hex(certificateFingerprint) == trustedFingerprint) {
-                        "Identidade do PC mudou; confira um novo código"
+
+                if (normalizedPin == null) {
+                    val expectedTrustedBytes = LanPairingAuthProtocol.hexToBytes(trustedFingerprint!!)
+                    check(MessageDigest.isEqual(certificateFingerprint, expectedTrustedBytes)) {
+                        "Identidade do PC mudou; gere um novo PIN no PC"
                     }
-                } else {
-                    check(comparisonCode(certificateFingerprint) == expectedCode) {
-                        "Código de pareamento não confere"
+                } else if (expectedHostFingerprint != null) {
+                    val discoveredBytes = LanPairingAuthProtocol.hexToBytes(expectedHostFingerprint)
+                    check(MessageDigest.isEqual(certificateFingerprint, discoveredBytes)) {
+                        "Identidade do PC não corresponde à descoberta; confira o ID no PC"
                     }
                 }
 
-                TcpFraming.write(
-                    tls.outputStream,
-                    ControlProtocolV1.encodeLanPairConfirm(certificateFingerprint),
+                val authMode = if (normalizedPin != null) {
+                    ControlProtocolV1.LAN_AUTH_MODE_PAIR_WITH_PIN
+                } else {
+                    ControlProtocolV1.LAN_AUTH_MODE_RECONNECT
+                }
+                val clientPublicKeySpki = clientIdentity.publicKeySpki
+                val sanitizedName = LanPairingAuthProtocol.sanitizeClientName(clientName)
+                val pinProof = if (normalizedPin != null) {
+                    LanPairingAuthProtocol.computePinProof(
+                        normalizedPin = normalizedPin,
+                        hostCertFingerprint = certificateFingerprint,
+                        serverNonce = challenge.serverNonce,
+                        clientPublicKeySpki = clientPublicKeySpki,
+                    )
+                } else {
+                    ByteArray(ControlProtocolV1.LAN_PIN_PROOF_BYTES)
+                }
+                val transcript = LanPairingAuthProtocol.buildAuthTranscript(
+                    hostCertFingerprint = certificateFingerprint,
+                    serverNonce = challenge.serverNonce,
+                    authMode = authMode,
+                    pinProof = pinProof,
+                    clientPublicKeySpki = clientPublicKeySpki,
+                    clientNameUtf8 = sanitizedName.toByteArray(Charsets.UTF_8),
                 )
-                val ack = ControlProtocolV1.decodeLanPairAck(
-                    TcpFraming.read(tls.inputStream, MAXIMUM_CONTROL_FRAME_BYTES),
+                val signatureDer = clientIdentity.sign(transcript)
+                val confirmFrame = ControlProtocolV1.encodeLanPairConfirm(
+                    LanPairConfirm(
+                        certificateFingerprint = certificateFingerprint,
+                        authMode = authMode,
+                        pinProof = pinProof,
+                        clientPublicKeySpki = clientPublicKeySpki,
+                        signatureDer = signatureDer,
+                        clientName = sanitizedName,
+                    ),
                 )
+                pinProof.fill(0)
+
+                TcpFraming.write(tls.outputStream, confirmFrame)
+
+                val responseFrame = TcpFraming.read(tls.inputStream, MAXIMUM_CONTROL_FRAME_BYTES)
+                val ack = when (ControlProtocolV1.peekType(responseFrame)) {
+                    ControlProtocolV1.LAN_PAIR_REJECT_TYPE -> {
+                        val reject = ControlProtocolV1.decodeLanPairReject(responseFrame)
+                        throw IllegalStateException(describeRejectReason(reject.reasonCode))
+                    }
+                    ControlProtocolV1.LAN_PAIR_ACK_TYPE -> ControlProtocolV1.decodeLanPairAck(responseFrame)
+                    else -> throw ProtocolException("Resposta inesperada durante autenticação LAN")
+                }
+
                 val clock = ClockSynchronizer.calibrate(
                     tls.inputStream,
                     tls.outputStream,
@@ -159,9 +224,12 @@ class LanTransport(
 
     override fun sendInput(frame: ByteArray) {
         val generation = connectionGeneration.get()
+        var writeFailure: Exception? = null
         synchronized(inputWriteGate) {
-            val udp = inputSocket.takeIf { state == TransportState.CONNECTED }
-                ?: throw IllegalStateException("LAN transport is disconnected")
+            if (connectionGeneration.get() != generation || state != TransportState.CONNECTED) {
+                throw IllegalStateException("LAN transport is disconnected")
+            }
+            val udp = inputSocket ?: throw IllegalStateException("LAN transport is disconnected")
             val secret = sessionSecret ?: throw IllegalStateException("LAN session secret is unavailable")
             try {
                 val authenticated = LanAuthenticatedDatagram.encode(frame, secret)
@@ -171,17 +239,23 @@ class LanTransport(
                     bytesSent = metrics.bytesSent + authenticated.size,
                 )
             } catch (failure: Exception) {
-                handleRuntimeFailure(generation, failure)
-                throw failure
+                writeFailure = failure
             }
+        }
+        writeFailure?.let { failure ->
+            handleRuntimeFailure(generation, failure)
+            throw failure
         }
     }
 
     override fun sendControl(frame: ByteArray) {
         val generation = connectionGeneration.get()
+        var writeFailure: Exception? = null
         synchronized(controlWriteGate) {
-            val tls = controlSocket.takeIf { state == TransportState.CONNECTED }
-                ?: throw IllegalStateException("LAN transport is disconnected")
+            if (connectionGeneration.get() != generation || state != TransportState.CONNECTED) {
+                throw IllegalStateException("LAN transport is disconnected")
+            }
+            val tls = controlSocket ?: throw IllegalStateException("LAN transport is disconnected")
             try {
                 TcpFraming.write(tls.outputStream, frame)
                 metrics = metrics.copy(
@@ -189,9 +263,12 @@ class LanTransport(
                     bytesSent = metrics.bytesSent + frame.size,
                 )
             } catch (failure: Exception) {
-                handleRuntimeFailure(generation, failure)
-                throw failure
+                writeFailure = failure
             }
+        }
+        writeFailure?.let { failure ->
+            handleRuntimeFailure(generation, failure)
+            throw failure
         }
     }
 
@@ -290,13 +367,26 @@ class LanTransport(
     }
 
     companion object {
-        private val CODE_PATTERN = Regex("[0-9A-F]{4}-[0-9A-F]{4}")
         private val FINGERPRINT_PATTERN = Regex("[0-9A-F]{64}")
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_TIMEOUT_MS = 8_000
         private const val HEARTBEAT_INTERVAL_MS = 3_000L
         private const val HEARTBEAT_READ_TIMEOUT_MS = 9_500
         private const val MAXIMUM_CONTROL_FRAME_BYTES = 65_535
+
+        internal fun describeRejectReason(reasonCode: Int): String = when (reasonCode) {
+            ControlProtocolV1.LAN_REJECT_PAIRING_REQUIRED ->
+                "Dispositivo não pareado neste PC; gere um PIN no PC e digite-o aqui"
+            ControlProtocolV1.LAN_REJECT_INVALID_OR_EXPIRED_PIN ->
+                "PIN inválido ou expirado; gere um novo PIN no PC"
+            ControlProtocolV1.LAN_REJECT_RATE_LIMITED ->
+                "Muitas tentativas de PIN incorretas; gere um novo PIN no PC"
+            ControlProtocolV1.LAN_REJECT_INVALID_SIGNATURE ->
+                "Falha na assinatura criptográfica do dispositivo"
+            ControlProtocolV1.LAN_REJECT_HOST_BUSY ->
+                "Outro dispositivo já está conectado na LAN deste PC"
+            else -> "Autenticação LAN rejeitada pelo PC (código $reasonCode)"
+        }
 
         internal fun comparisonCode(fingerprint: ByteArray): String {
             val value = hex(fingerprint).take(8)

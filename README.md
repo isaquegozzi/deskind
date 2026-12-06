@@ -30,8 +30,8 @@ Baixe os binários prontos na página de [**Releases do GitHub**](https://github
 1. **Windows:** instale com `DeskInk-Setup-1.0.0-win-x64.exe` (ou extraia o ZIP e abra `DeskInk.exe`). Permita no Firewall do Windows para **redes privadas**.
 2. **Android:** instale `DeskInk-Android-1.0.0.apk` no tablet.
 3. **Conecte:**
-   - **LAN (sem cabo):** toque em **Conexão > Buscar PCs na rede**, digite o código `XXXX-XXXX` exibido na janela do DeskInk no PC e toque em **Conectar LAN** (nas próximas vezes o PC já fica confiável).
-   - **USB/ADB (menor latência):** com a Depuração USB ativa e `adb` no `PATH`, conecte o cabo, clique em **Preparar USB** na janela do PC e toque em **Conectar USB** no tablet.
+   - **USB/ADB (padrão, menor latência):** com a Depuração USB ativa e `adb` no `PATH`, conecte o cabo, clique em **Preparar USB** na janela do PC e toque em **Conectar USB** no tablet.
+   - **LAN (opt-in com autenticação mútua):** clique em **Ativar LAN** e depois em **Gerar PIN** na janela do PC (PIN de uso único válido por 2 min). No tablet, toque em **Conexão > Buscar PCs na rede**, digite o PIN `XXXX-XXXX` exibido no PC e toque em **Conectar LAN** (nas próximas vezes o tablet reconecta com sua chave criptográfica ECDSA P-256 sem precisar de novo PIN).
 
 Guia completo e solução de problemas em [`docs/install-and-troubleshooting.md`](docs/install-and-troubleshooting.md).
 
@@ -97,7 +97,9 @@ docs/           # Arquitetura, protocolo, ADRs, segurança, roteiro de GIF e evi
 ### Rodar o host pela linha de comando (opcional)
 
 ```powershell
-dotnet run --project apps/windows/DeskInk.WindowsHost -- --enable-all --enable-lan --ui
+dotnet run --project apps/windows/DeskInk.WindowsHost -- --enable-all --ui
+# Para ativar LAN via CLI (opt-in) e opcionalmente abrir janela de pareamento (PIN de 2 min):
+dotnet run --project apps/windows/DeskInk.WindowsHost -- --enable-all --enable-lan --pair-lan --ui
 ```
 
 Flags opcionais de mapeamento: `--monitor N`, `--aspect-mode stretch|fit-tablet|fit-monitor`, `--aspect-align center|start|end`, `--region x,y,w,h` (em `%`).
@@ -110,7 +112,7 @@ Para gerar localmente o instalador Windows, o pacote portátil ZIP, o APK e o ar
 ./scripts/package-mvp.ps1 -Version 1.0.0 -Force
 ```
 
-No GitHub Actions, o workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) executa toda a suíte de testes e publica os artefatos automaticamente ao criar uma tag `v*` (por exemplo `git tag -a v1.0.0 -m "Release v1.0.0" && git push origin v1.0.0`). Se os secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD` estiverem configurados no repositório, o APK é assinado com a chave de release; caso contrário, o pipeline gera automaticamente o APK assinado para *sideload*.
+No GitHub Actions, o workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) executa toda a suíte de testes e publica os artefatos automaticamente ao criar uma tag `v*` (por exemplo `git tag -a v1.0.0 -m "Release v1.0.0" && git push origin v1.0.0`). Os quatro secrets de assinatura Android (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD`) são obrigatórios: builds de release falham fechados (*fail-closed*) se algum estiver ausente e nunca assinam um APK de release com a chave `debug`.
 
 ---
 

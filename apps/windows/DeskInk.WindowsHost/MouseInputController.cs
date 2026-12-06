@@ -7,9 +7,7 @@ namespace DeskInk.WindowsHost;
 
 public sealed class MouseInputController
 {
-    private DesktopCoordinateMapper _mapper;
-    private CoordinateMappingSettings _mappingSettings;
-    private SurfaceSize? _tabletSurface;
+    private readonly MonitorMappingState _mappingState;
     private long _moves;
     private long _leftDown;
     private long _leftUp;
@@ -17,23 +15,16 @@ public sealed class MouseInputController
     private long _rightUp;
     private long _wheel;
 
-    private MouseInputController(
-        DesktopCoordinateMapper mapper,
-        string monitorDescription,
-        CoordinateMappingSettings mappingSettings,
-        SurfaceSize? tabletSurface)
+    private MouseInputController(MonitorMappingSnapshot initialSnapshot)
     {
-        _mapper = mapper;
-        MonitorDescription = monitorDescription;
-        _mappingSettings = mappingSettings;
-        _tabletSurface = tabletSurface;
+        _mappingState = new MonitorMappingState(initialSnapshot);
     }
 
-    public string MonitorDescription { get; private set; }
-    public int MonitorIndex { get; private set; }
+    public string MonitorDescription => _mappingState.Current.MonitorDescription;
+    public int MonitorIndex => _mappingState.Current.MonitorIndex;
     public int MonitorCount => Screen.AllScreens.Length;
-    public DesktopRectangle ActiveMonitorRegion => Volatile.Read(ref _mapper).ActiveMonitorRegion;
-    public DesktopRectangle EffectiveDestination => Volatile.Read(ref _mapper).EffectiveDestination;
+    public DesktopRectangle ActiveMonitorRegion => _mappingState.Current.Mapper.ActiveMonitorRegion;
+    public DesktopRectangle EffectiveDestination => _mappingState.Current.Mapper.EffectiveDestination;
 
     public string MetricsText =>
         $"move={Interlocked.Read(ref _moves)} " +
@@ -48,31 +39,27 @@ public sealed class MouseInputController
     {
         var settings = mappingSettings ?? CoordinateMappingSettings.Default;
         var (mapper, description) = CreateMonitorMapping(monitorIndex, settings, tabletSurface);
-        return new MouseInputController(mapper, description, settings, tabletSurface)
-        {
-            MonitorIndex = monitorIndex,
-        };
+        return new MouseInputController(new MonitorMappingSnapshot(
+            monitorIndex,
+            description,
+            settings,
+            tabletSurface,
+            mapper));
     }
 
-    public void SetMonitor(int monitorIndex)
-    {
-        var (mapper, description) = CreateMonitorMapping(monitorIndex, _mappingSettings, _tabletSurface);
-        Volatile.Write(ref _mapper, mapper);
-        MonitorDescription = description;
-        MonitorIndex = monitorIndex;
-    }
+    public void SetMonitor(int monitorIndex) =>
+        _mappingState.SetMonitor(monitorIndex, CreateMonitorMapping);
 
-    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface)
-    {
-        var screens = Screen.AllScreens;
-        var targetIndex = screens.Length > 0 ? Math.Clamp(MonitorIndex, 0, screens.Length - 1) : 0;
-        var (mapper, description) = CreateMonitorMapping(targetIndex, settings, tabletSurface);
-        _mappingSettings = settings;
-        _tabletSurface = tabletSurface;
-        Volatile.Write(ref _mapper, mapper);
-        MonitorDescription = description;
-        MonitorIndex = targetIndex;
-    }
+    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface) =>
+        _mappingState.SetMapping(
+            settings,
+            tabletSurface,
+            currentIndex =>
+            {
+                var screens = Screen.AllScreens;
+                return screens.Length > 0 ? Math.Clamp(currentIndex, 0, screens.Length - 1) : 0;
+            },
+            CreateMonitorMapping);
 
     public static DesktopRectangle GetMonitorBounds(int monitorIndex)
     {
@@ -154,7 +141,7 @@ public sealed class MouseInputController
 
     private Input AbsoluteMove(ushort x, ushort y)
     {
-        var mapped = Volatile.Read(ref _mapper).Map(x, y);
+        var mapped = _mappingState.Current.Mapper.Map(x, y);
         return Mouse(
             mapped.X,
             mapped.Y,

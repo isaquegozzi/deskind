@@ -11,19 +11,30 @@ val deskinkVersionCode = (project.findProperty("deskinkVersionCode") as String?)
     ?.toIntOrNull()
     ?: 10000
 
-val releaseKeystorePath = (project.findProperty("deskinkKeystorePath") as String?)
-    ?: System.getenv("DESKINK_KEYSTORE_PATH")
-val releaseKeystorePassword = (project.findProperty("deskinkKeystorePassword") as String?)
-    ?: System.getenv("DESKINK_KEYSTORE_PASSWORD")
-val releaseKeyAlias = (project.findProperty("deskinkKeyAlias") as String?)
-    ?: System.getenv("DESKINK_KEY_ALIAS")
-val releaseKeyPassword = (project.findProperty("deskinkKeyPassword") as String?)
-    ?: System.getenv("DESKINK_KEY_PASSWORD")
-val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
-    file(releaseKeystorePath).isFile &&
-    !releaseKeystorePassword.isNullOrBlank() &&
-    !releaseKeyAlias.isNullOrBlank() &&
-    !releaseKeyPassword.isNullOrBlank()
+val releaseKeystorePath = providers.gradleProperty("deskinkKeystorePath")
+    .orElse(providers.environmentVariable("DESKINK_KEYSTORE_PATH"))
+    .orNull
+val releaseKeystorePassword = providers.gradleProperty("deskinkKeystorePassword")
+    .orElse(providers.environmentVariable("DESKINK_KEYSTORE_PASSWORD"))
+    .orNull
+val releaseKeyAlias = providers.gradleProperty("deskinkKeyAlias")
+    .orElse(providers.environmentVariable("DESKINK_KEY_ALIAS"))
+    .orNull
+val releaseKeyPassword = providers.gradleProperty("deskinkKeyPassword")
+    .orElse(providers.environmentVariable("DESKINK_KEY_PASSWORD"))
+    .orNull
+
+val missingReleaseSigningReasons = buildList {
+    if (releaseKeystorePath.isNullOrBlank()) {
+        add("DESKINK_KEYSTORE_PATH")
+    } else if (!file(releaseKeystorePath).isFile) {
+        add("DESKINK_KEYSTORE_PATH (file not found)")
+    }
+    if (releaseKeystorePassword.isNullOrBlank()) add("DESKINK_KEYSTORE_PASSWORD")
+    if (releaseKeyAlias.isNullOrBlank()) add("DESKINK_KEY_ALIAS")
+    if (releaseKeyPassword.isNullOrBlank()) add("DESKINK_KEY_PASSWORD")
+}
+val hasReleaseSigning = missingReleaseSigningReasons.isEmpty()
 
 android {
     namespace = "com.deskink.android"
@@ -53,10 +64,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Fail closed: never fall back to the debug signing key for release builds.
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -81,4 +93,30 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+}
+
+val verifyReleaseSigningConfig = tasks.register("verifyReleaseSigningConfig") {
+    val signingConfigured = hasReleaseSigning
+    val missingDetails = missingReleaseSigningReasons
+    doLast {
+        if (!signingConfigured) {
+            throw GradleException(
+                "Release signing is required (fail-closed): refusing to build or sign a release APK " +
+                    "without dedicated release credentials (never falling back to the debug key). " +
+                    "Set DESKINK_KEYSTORE_PATH, DESKINK_KEYSTORE_PASSWORD, DESKINK_KEY_ALIAS, and " +
+                    "DESKINK_KEY_PASSWORD (or -PdeskinkKeystore* Gradle properties). " +
+                    "Missing/invalid: ${missingDetails.joinToString(", ")}",
+            )
+        }
+    }
+}
+
+tasks.matching { task ->
+    task.name == "assembleRelease" ||
+        task.name == "bundleRelease" ||
+        task.name == "packageRelease" ||
+        task.name == "validateSigningRelease" ||
+        task.name == "signReleaseBundle"
+}.configureEach {
+    dependsOn(verifyReleaseSigningConfig)
 }

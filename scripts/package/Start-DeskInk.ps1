@@ -27,11 +27,11 @@ if ($null -ne $adb) {
         Write-Warning 'Mais de um Android conectado. Use LAN ou deixe apenas o tablet desejado no USB.'
     }
     else {
-        Write-Host 'Nenhum tablet ADB detectado; a conexão LAN continua disponível.'
+        Write-Host 'Nenhum tablet ADB detectado; você pode ativar a LAN na janela do DeskInk.'
     }
 }
 else {
-    Write-Host 'ADB não encontrado; a conexão LAN continua disponível.'
+    Write-Host 'ADB não encontrado; você pode ativar a LAN na janela do DeskInk.'
 }
 
-& $hostExecutable --enable-all --enable-lan --ui
+& $hostExecutable --enable-all --ui

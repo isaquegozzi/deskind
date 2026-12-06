@@ -27,8 +27,12 @@ public sealed class DeskInkStatusForm : Form
     private readonly Label _adbStatus = ValueLabel(9.5F);
     private readonly Button _adbRetryButton;
     private readonly Label _lanInfo = ValueLabel(9.5F);
+    private readonly Button _lanToggleButton;
     private readonly Label _lanCode = new();
+    private readonly Button _startPairingButton;
     private readonly Button _copyCodeButton;
+    private readonly Label _lanDevices = ValueLabel(9.5F);
+    private readonly Button _revokeDevicesButton;
     private readonly ComboBox _monitorCombo = DarkComboBox();
     private readonly ComboBox _aspectModeCombo = DarkComboBox();
     private readonly ComboBox _alignmentCombo = DarkComboBox();
@@ -64,7 +68,10 @@ public sealed class DeskInkStatusForm : Form
         FormBorderStyle = FormBorderStyle.Sizable;
 
         _adbRetryButton = ActionButton("Preparar USB", (_, _) => RetryAdbSetup());
-        _copyCodeButton = ActionButton("Copiar código", (_, _) => CopyLanCode());
+        _lanToggleButton = ActionButton("Ativar LAN", (_, _) => ToggleLan());
+        _startPairingButton = ActionButton("Gerar PIN", (_, _) => StartLanPairing());
+        _copyCodeButton = ActionButton("Copiar PIN", (_, _) => CopyLanCode());
+        _revokeDevicesButton = ActionButton("Revogar", (_, _) => RevokeTrustedDevices());
         _copyDiagnosticsButton = ActionButton("Copiar diagnóstico", (_, _) => CopyDiagnostics());
 
         _lanCode.AutoSize = true;
@@ -179,14 +186,17 @@ public sealed class DeskInkStatusForm : Form
         stack.Controls.Add(_warningBanner, 0, 1);
 
         var adbRow = InlineActionRow(_adbStatus, _adbRetryButton);
-        var lanCodeRow = InlineActionRow(_lanCode, _copyCodeButton);
+        var lanInfoRow = InlineActionRow(_lanInfo, _lanToggleButton);
+        var lanCodeRow = InlineTwoActionRow(_lanCode, _startPairingButton, _copyCodeButton);
+        var lanDevicesRow = InlineActionRow(_lanDevices, _revokeDevicesButton);
         stack.Controls.Add(BuildSection(
             "CONEXÃO",
             ("Transporte", _transport),
             ("Sessão", _session),
             ("USB / ADB", adbRow),
-            ("LAN (IPv4)", _lanInfo),
-            ("Código LAN", lanCodeRow)), 0, 2);
+            ("LAN (opt-in)", lanInfoRow),
+            ("PIN pareamento", lanCodeRow),
+            ("Dispositivos LAN", lanDevicesRow)), 0, 2);
 
         BuildCustomRegionRow();
         stack.Controls.Add(BuildSection(
@@ -265,6 +275,31 @@ public sealed class DeskInkStatusForm : Form
         action.Margin = new Padding(8, 3, 0, 3);
         row.Controls.Add(content, 0, 0);
         row.Controls.Add(action, 1, 0);
+        return row;
+    }
+
+    private static Control InlineTwoActionRow(Control content, Button firstAction, Button secondAction)
+    {
+        var row = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Height = 34,
+        };
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        content.Dock = DockStyle.Fill;
+        if (content is Label label) label.TextAlign = ContentAlignment.MiddleLeft;
+        firstAction.Height = 28;
+        firstAction.Margin = new Padding(8, 3, 0, 3);
+        secondAction.Height = 28;
+        secondAction.Margin = new Padding(6, 3, 0, 3);
+        row.Controls.Add(content, 0, 0);
+        row.Controls.Add(firstAction, 1, 0);
+        row.Controls.Add(secondAction, 2, 0);
         return row;
     }
 
@@ -389,18 +424,46 @@ public sealed class DeskInkStatusForm : Form
 
             if (snapshot.LanEnabled)
             {
+                _lanToggleButton.Text = "Desativar LAN";
                 _lanInfo.Text = snapshot.LanAddresses.Count > 0
                     ? string.Join("  •  ", snapshot.LanAddresses)
                     : "Aguardando rede local";
-                _lanCode.Text = snapshot.LanPairCode ?? "—";
-                _copyCodeButton.Enabled = !string.IsNullOrWhiteSpace(snapshot.LanPairCode);
+                if (snapshot.LanPairingWindowOpen &&
+                    _host.TryGetActiveLanPairingPin(out var activePin, out var remaining))
+                {
+                    _lanCode.Text = $"{activePin} ({remaining}s)";
+                    _copyCodeButton.Enabled = true;
+                }
+                else
+                {
+                    _lanCode.Text = "Fechado (clique em Gerar PIN)";
+                    _copyCodeButton.Enabled = false;
+                }
+                _startPairingButton.Enabled = true;
             }
             else
             {
-                _lanInfo.Text = snapshot.LanError ?? "Desativada";
+                _lanToggleButton.Text = "Ativar LAN";
+                _lanInfo.Text = snapshot.LanError ?? "Desativada (USB ativo por padrão)";
                 _lanCode.Text = "—";
+                _startPairingButton.Enabled = false;
                 _copyCodeButton.Enabled = false;
             }
+
+            var trustedLabel = snapshot.TrustedLanClientCount switch
+            {
+                0 => "Nenhum pareado",
+                1 => "1 dispositivo pareado",
+                _ => $"{snapshot.TrustedLanClientCount} dispositivos pareados",
+            };
+            var identitySuffix = string.IsNullOrWhiteSpace(snapshot.LanIdentityCode)
+                ? string.Empty
+                : $"  •  ID {snapshot.LanIdentityCode}";
+            var connectedSuffix = string.IsNullOrWhiteSpace(snapshot.ConnectedLanClientName)
+                ? string.Empty
+                : $"  •  ativo: {snapshot.ConnectedLanClientName}";
+            _lanDevices.Text = $"{trustedLabel}{identitySuffix}{connectedSuffix}";
+            _revokeDevicesButton.Enabled = snapshot.TrustedLanClientCount > 0;
 
             SyncMonitorDropdown(snapshot.MonitorIndex);
             SyncMappingControls(snapshot.MappingSettings);
@@ -619,11 +682,64 @@ public sealed class DeskInkStatusForm : Form
         }
     }
 
+    private void ToggleLan()
+    {
+        try
+        {
+            _uiFeedbackError = null;
+            _host.ClearLastError();
+            if (_host.GetStatusSnapshot().LanEnabled)
+            {
+                _host.DisableLan();
+            }
+            else
+            {
+                _host.EnableLan();
+            }
+            RefreshStatus();
+        }
+        catch (Exception exception)
+        {
+            _uiFeedbackError = $"Erro ao alternar LAN: {exception.Message}";
+            RefreshStatus();
+        }
+    }
+
+    private void StartLanPairing()
+    {
+        try
+        {
+            _uiFeedbackError = null;
+            _host.ClearLastError();
+            _host.StartLanPairingWindow();
+            RefreshStatus();
+        }
+        catch (Exception exception)
+        {
+            _uiFeedbackError = $"Erro ao gerar PIN LAN: {exception.Message}";
+            RefreshStatus();
+        }
+    }
+
+    private void RevokeTrustedDevices()
+    {
+        try
+        {
+            _uiFeedbackError = null;
+            _host.RevokeAllTrustedLanClients();
+            RefreshStatus();
+        }
+        catch (Exception exception)
+        {
+            _uiFeedbackError = $"Erro ao revogar dispositivos LAN: {exception.Message}";
+            RefreshStatus();
+        }
+    }
+
     private void CopyLanCode()
     {
-        var code = _host.GetStatusSnapshot().LanPairCode;
-        if (string.IsNullOrWhiteSpace(code)) return;
-        TryCopyText(code, _copyCodeButton, "Copiar código");
+        if (!_host.TryGetActiveLanPairingPin(out var pin, out _)) return;
+        TryCopyText(pin, _copyCodeButton, "Copiar PIN");
     }
 
     private void CopyDiagnostics()
@@ -632,13 +748,14 @@ public sealed class DeskInkStatusForm : Form
         var mapping = snapshot.MappingSettings;
         var text =
             $"DeskInk 1.0 | connected={snapshot.Connected} transport={snapshot.Transport} " +
-            $"session={snapshot.SessionId?.ToString("X16") ?? "none"} monitor={snapshot.MonitorIndex} " +
+            $"session={snapshot.SessionId?.ToString("X16") ?? "none"} monitor={snapshot.MonitorIndex}/{snapshot.MonitorCount} " +
             $"output={snapshot.OutputMode} aspect={mapping.AspectMode}/{mapping.Alignment} " +
             $"region={mapping.MonitorRegion.LeftBps},{mapping.MonitorRegion.TopBps}," +
             $"{mapping.MonitorRegion.WidthBps},{mapping.MonitorRegion.HeightBps} " +
             $"effective={snapshot.EffectiveDestination.Width}x{snapshot.EffectiveDestination.Height} " +
             $"frames={snapshot.Frames} samples={snapshot.Samples} " +
-            $"adb=\"{snapshot.AdbStatus}\" lanCode={snapshot.LanPairCode ?? "off"} " +
+            $"adb=\"{snapshot.AdbStatus}\" lan={(snapshot.LanEnabled ? "on" : "off")} " +
+            $"lanId={snapshot.LanIdentityCode ?? "off"} trustedLan={snapshot.TrustedLanClientCount} " +
             $"error=\"{snapshot.LastError ?? snapshot.LanError ?? "none"}\"";
         TryCopyText(text, _copyDiagnosticsButton, "Copiar diagnóstico");
     }

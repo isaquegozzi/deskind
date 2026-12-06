@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 using DeskInk.Core.Input;
 using DeskInk.Core.Overlay;
 using DeskInk.Core.Transport;
@@ -28,6 +29,7 @@ public enum ControlMessageType : byte
     LanPairChallenge = 0x30,
     LanPairConfirm = 0x31,
     LanPairAck = 0x32,
+    LanPairReject = 0x33,
 }
 
 public enum MouseMode : byte
@@ -75,7 +77,43 @@ public readonly record struct DisplayMappingStateMessage(
     CoordinateMappingSettings Settings,
     int ActiveRegionWidthPx,
     int ActiveRegionHeightPx);
-public readonly record struct LanPairChallengeMessage(byte[] CertificateFingerprint);
+public enum LanAuthMode : byte
+{
+    Reconnect = 0x00,
+    PairWithPin = 0x01,
+}
+
+[Flags]
+public enum LanPairChallengeFlags : byte
+{
+    None = 0x00,
+    PairingWindowOpen = 0x01,
+}
+
+public enum LanPairRejectReason : byte
+{
+    PairingRequired = 1,
+    InvalidOrExpiredPin = 2,
+    RateLimited = 3,
+    InvalidSignature = 4,
+    HostBusy = 5,
+}
+
+public readonly record struct LanPairChallengeMessage(
+    byte[] CertificateFingerprint,
+    byte[] ServerNonce,
+    LanPairChallengeFlags Flags);
+
+public readonly record struct LanPairConfirmMessage(
+    byte[] CertificateFingerprint,
+    LanAuthMode AuthMode,
+    byte[] PinProof,
+    byte[] ClientPublicKeySpki,
+    byte[] SignatureDer,
+    string ClientName);
+
+public readonly record struct LanPairRejectMessage(LanPairRejectReason Reason);
+
 public readonly record struct LanPairAckMessage(
     ulong SessionId,
     byte[] SessionSecret,
@@ -88,6 +126,15 @@ public static class ControlProtocolV1
     private delegate void PayloadWriter(Span<byte> payload);
 
     public const int BindTokenBytes = 16;
+    public const int LanServerNonceBytes = 32;
+    public const int LanPinProofBytes = 32;
+    public const int LanChallengePayloadBytes = SHA256.HashSizeInBytes + LanServerNonceBytes + 1;
+    public const int LanConfirmFixedPayloadBytes = SHA256.HashSizeInBytes + 2 + LanPinProofBytes + 6;
+    public const int LanMinClientPublicKeyBytes = 64;
+    public const int LanMaxClientPublicKeyBytes = 256;
+    public const int LanMinSignatureBytes = 64;
+    public const int LanMaxSignatureBytes = 128;
+    public const int LanMaxClientNameBytes = 64;
 
     public static byte[] EncodeHello(HelloMessage message)
     {
@@ -370,20 +417,162 @@ public static class ControlProtocolV1
         return new DisplayMappingStateMessage(sessionId, payload[0], settings, (int)width, (int)height);
     }
 
-    public static byte[] EncodeLanPairChallenge(ReadOnlySpan<byte> certificateFingerprint)
+    public static byte[] EncodeLanPairChallenge(
+        ReadOnlySpan<byte> certificateFingerprint,
+        ReadOnlySpan<byte> serverNonce,
+        LanPairChallengeFlags flags = LanPairChallengeFlags.None)
     {
         if (certificateFingerprint.Length != SHA256.HashSizeInBytes)
             throw new ProtocolException("LAN certificate fingerprint must be SHA-256");
-        var copy = certificateFingerprint.ToArray();
-        return Encode(ControlMessageType.LanPairChallenge, 0, copy.Length, payload => copy.CopyTo(payload));
+        if (serverNonce.Length != LanServerNonceBytes || IsAllZero(serverNonce))
+            throw new ProtocolException("LAN server nonce must be 32 non-zero bytes");
+        if (((byte)flags & ~(byte)LanPairChallengeFlags.PairingWindowOpen) != 0)
+            throw new ProtocolException("Unknown LAN challenge flags");
+        var fingerprintCopy = certificateFingerprint.ToArray();
+        var nonceCopy = serverNonce.ToArray();
+        return Encode(ControlMessageType.LanPairChallenge, 0, LanChallengePayloadBytes, payload =>
+        {
+            fingerprintCopy.CopyTo(payload[0..32]);
+            nonceCopy.CopyTo(payload[32..64]);
+            payload[64] = (byte)flags;
+        });
     }
 
-    public static byte[] DecodeLanPairConfirm(ReadOnlySpan<byte> frame)
+    public static LanPairChallengeMessage DecodeLanPairChallenge(ReadOnlySpan<byte> frame)
     {
-        var payload = Validate(frame, ControlMessageType.LanPairConfirm, SHA256.HashSizeInBytes);
+        var payload = Validate(frame, ControlMessageType.LanPairChallenge, LanChallengePayloadBytes);
+        if (BinaryPrimitives.ReadUInt64LittleEndian(frame[12..20]) != 0)
+            throw new ProtocolException("LAN_PAIR_CHALLENGE session must be zero");
+        var serverNonce = payload[32..64];
+        if (IsAllZero(serverNonce))
+            throw new ProtocolException("LAN server nonce is all zero");
+        var rawFlags = payload[64];
+        if ((rawFlags & ~(byte)LanPairChallengeFlags.PairingWindowOpen) != 0)
+            throw new ProtocolException("Unknown LAN challenge flags");
+        return new LanPairChallengeMessage(
+            payload[0..32].ToArray(),
+            serverNonce.ToArray(),
+            (LanPairChallengeFlags)rawFlags);
+    }
+
+    public static byte[] EncodeLanPairConfirm(LanPairConfirmMessage message)
+    {
+        if (message.CertificateFingerprint.Length != SHA256.HashSizeInBytes)
+            throw new ProtocolException("LAN certificate fingerprint must be SHA-256");
+        if (!Enum.IsDefined(typeof(LanAuthMode), message.AuthMode))
+            throw new ProtocolException("Unknown LAN authentication mode");
+        if (message.PinProof.Length != LanPinProofBytes)
+            throw new ProtocolException("LAN PIN proof must be 32 bytes");
+        if (message.AuthMode == LanAuthMode.Reconnect && !IsAllZero(message.PinProof))
+            throw new ProtocolException("LAN reconnect PIN proof must be zero");
+        if (message.ClientPublicKeySpki.Length is < LanMinClientPublicKeyBytes or > LanMaxClientPublicKeyBytes)
+            throw new ProtocolException("LAN client public key length is outside limits");
+        if (message.SignatureDer.Length is < LanMinSignatureBytes or > LanMaxSignatureBytes)
+            throw new ProtocolException("LAN client signature length is outside limits");
+        var nameBytes = Encoding.UTF8.GetBytes(message.ClientName ?? string.Empty);
+        if (nameBytes.Length > LanMaxClientNameBytes)
+            throw new ProtocolException("LAN client name exceeds 64 UTF-8 bytes");
+
+        var payloadBytes = LanConfirmFixedPayloadBytes +
+            message.ClientPublicKeySpki.Length +
+            message.SignatureDer.Length +
+            nameBytes.Length;
+        return Encode(ControlMessageType.LanPairConfirm, 0, payloadBytes, payload =>
+        {
+            message.CertificateFingerprint.CopyTo(payload[0..32]);
+            payload[32] = (byte)message.AuthMode;
+            payload[33] = 0;
+            message.PinProof.CopyTo(payload[34..66]);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[66..68], checked((ushort)message.ClientPublicKeySpki.Length));
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[68..70], checked((ushort)message.SignatureDer.Length));
+            BinaryPrimitives.WriteUInt16LittleEndian(payload[70..72], checked((ushort)nameBytes.Length));
+            var offset = LanConfirmFixedPayloadBytes;
+            message.ClientPublicKeySpki.CopyTo(payload[offset..(offset + message.ClientPublicKeySpki.Length)]);
+            offset += message.ClientPublicKeySpki.Length;
+            message.SignatureDer.CopyTo(payload[offset..(offset + message.SignatureDer.Length)]);
+            offset += message.SignatureDer.Length;
+            nameBytes.CopyTo(payload[offset..(offset + nameBytes.Length)]);
+        });
+    }
+
+    public static LanPairConfirmMessage DecodeLanPairConfirm(ReadOnlySpan<byte> frame)
+    {
+        var payload = ValidateVariablePayload(frame, ControlMessageType.LanPairConfirm, LanConfirmFixedPayloadBytes);
         if (BinaryPrimitives.ReadUInt64LittleEndian(frame[12..20]) != 0)
             throw new ProtocolException("LAN_PAIR_CONFIRM session must be zero");
-        return payload.ToArray();
+
+        var rawMode = payload[32];
+        if (!Enum.IsDefined(typeof(LanAuthMode), rawMode))
+            throw new ProtocolException($"Unknown LAN authentication mode: {rawMode}");
+        var authMode = (LanAuthMode)rawMode;
+        if (payload[33] != 0)
+            throw new ProtocolException("Reserved byte in LAN_PAIR_CONFIRM is non-zero");
+
+        var pinProof = payload[34..66];
+        if (authMode == LanAuthMode.Reconnect && !IsAllZero(pinProof))
+            throw new ProtocolException("LAN reconnect PIN proof must be zero");
+
+        var publicKeyLength = BinaryPrimitives.ReadUInt16LittleEndian(payload[66..68]);
+        var signatureLength = BinaryPrimitives.ReadUInt16LittleEndian(payload[68..70]);
+        var clientNameLength = BinaryPrimitives.ReadUInt16LittleEndian(payload[70..72]);
+
+        if (publicKeyLength is < LanMinClientPublicKeyBytes or > LanMaxClientPublicKeyBytes)
+            throw new ProtocolException("LAN client public key length is outside limits");
+        if (signatureLength is < LanMinSignatureBytes or > LanMaxSignatureBytes)
+            throw new ProtocolException("LAN client signature length is outside limits");
+        if (clientNameLength > LanMaxClientNameBytes)
+            throw new ProtocolException("LAN client name length is outside limits");
+
+        var expectedPayloadBytes = LanConfirmFixedPayloadBytes + publicKeyLength + signatureLength + clientNameLength;
+        if (payload.Length != expectedPayloadBytes)
+            throw new ProtocolException("LAN_PAIR_CONFIRM payload length mismatch");
+
+        var offset = LanConfirmFixedPayloadBytes;
+        var publicKeySpki = payload[offset..(offset + publicKeyLength)].ToArray();
+        offset += publicKeyLength;
+        var signatureDer = payload[offset..(offset + signatureLength)].ToArray();
+        offset += signatureLength;
+        string clientName;
+        try
+        {
+            clientName = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+                .GetString(payload[offset..(offset + clientNameLength)]);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw new ProtocolException($"LAN client name is not valid UTF-8: {exception.Message}");
+        }
+
+        return new LanPairConfirmMessage(
+            payload[0..32].ToArray(),
+            authMode,
+            pinProof.ToArray(),
+            publicKeySpki,
+            signatureDer,
+            clientName);
+    }
+
+    public static byte[] EncodeLanPairReject(LanPairRejectReason reason)
+    {
+        if (!Enum.IsDefined(typeof(LanPairRejectReason), reason))
+            throw new ProtocolException("Unknown LAN pair reject reason");
+        return Encode(ControlMessageType.LanPairReject, 0, 2, payload =>
+        {
+            payload[0] = (byte)reason;
+            payload[1] = 0;
+        });
+    }
+
+    public static LanPairRejectMessage DecodeLanPairReject(ReadOnlySpan<byte> frame)
+    {
+        var payload = Validate(frame, ControlMessageType.LanPairReject, 2);
+        if (BinaryPrimitives.ReadUInt64LittleEndian(frame[12..20]) != 0)
+            throw new ProtocolException("LAN_PAIR_REJECT session must be zero");
+        if (!Enum.IsDefined(typeof(LanPairRejectReason), payload[0]))
+            throw new ProtocolException($"Unknown LAN pair reject reason: {payload[0]}");
+        if (payload[1] != 0)
+            throw new ProtocolException("Reserved byte in LAN_PAIR_REJECT is non-zero");
+        return new LanPairRejectMessage((LanPairRejectReason)payload[0]);
     }
 
     public static byte[] EncodeLanPairAck(LanPairAckMessage message)
@@ -401,6 +590,23 @@ public static class ControlProtocolV1
             payload[33] = message.SelectedMonitorIndex;
             BinaryPrimitives.WriteUInt16LittleEndian(payload[34..36], message.UdpInputPort);
         });
+    }
+
+    public static LanPairAckMessage DecodeLanPairAck(ReadOnlySpan<byte> frame)
+    {
+        var payload = Validate(frame, ControlMessageType.LanPairAck, 36);
+        var sessionId = ReadSession(frame, "LAN_PAIR_ACK");
+        var monitorCount = payload[32];
+        var selectedMonitorIndex = payload[33];
+        var udpPort = BinaryPrimitives.ReadUInt16LittleEndian(payload[34..36]);
+        if (monitorCount == 0 || selectedMonitorIndex >= monitorCount || udpPort == 0)
+            throw new ProtocolException("Invalid LAN pair metadata");
+        return new LanPairAckMessage(
+            sessionId,
+            payload[0..32].ToArray(),
+            monitorCount,
+            selectedMonitorIndex,
+            udpPort);
     }
 
     private static ulong ReadSession(ReadOnlySpan<byte> frame, string messageName)
@@ -461,6 +667,24 @@ public static class ControlProtocolV1
     {
         var expectedFrameBytes = ProtocolV1Codec.HeaderBytes + expectedPayloadBytes;
         if (frame.Length != expectedFrameBytes) throw new ProtocolException("Control frame length mismatch");
+        return ValidateHeader(frame, expectedType);
+    }
+
+    private static ReadOnlySpan<byte> ValidateVariablePayload(
+        ReadOnlySpan<byte> frame,
+        ControlMessageType expectedType,
+        int minimumPayloadBytes)
+    {
+        var minimumFrameBytes = ProtocolV1Codec.HeaderBytes + minimumPayloadBytes;
+        if (frame.Length < minimumFrameBytes || frame.Length > DeskInkConstants.MaximumControlFrameBytes)
+            throw new ProtocolException("Control frame length mismatch");
+        return ValidateHeader(frame, expectedType);
+    }
+
+    private static ReadOnlySpan<byte> ValidateHeader(
+        ReadOnlySpan<byte> frame,
+        ControlMessageType expectedType)
+    {
         if (BinaryPrimitives.ReadUInt32LittleEndian(frame[0..4]) != DeskInkConstants.ProtocolMagic)
         {
             throw new ProtocolException("Bad protocol magic");
@@ -480,5 +704,15 @@ public static class ControlProtocolV1
             throw new ProtocolException("Control header length mismatch");
         }
         return frame[ProtocolV1Codec.HeaderBytes..];
+    }
+
+    private static bool IsAllZero(ReadOnlySpan<byte> bytes)
+    {
+        byte accumulator = 0;
+        for (var index = 0; index < bytes.Length; index++)
+        {
+            accumulator |= bytes[index];
+        }
+        return accumulator == 0;
     }
 }

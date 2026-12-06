@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,8 +30,10 @@ import com.deskink.android.input.StylusSurfaceMapping
 import com.deskink.android.input.StylusTelemetrySnapshot
 import com.deskink.android.protocol.ControlProtocolV1
 import com.deskink.android.transport.AdbUsbTransport
+import com.deskink.android.transport.AndroidKeyStoreLanClientIdentity
 import com.deskink.android.transport.DiscoveredDeskInkHost
 import com.deskink.android.transport.InputTransport
+import com.deskink.android.transport.LanClientIdentity
 import com.deskink.android.transport.LanDiscoveryClient
 import com.deskink.android.transport.LanTransport
 import com.deskink.android.transport.ReconnectPolicy
@@ -50,6 +53,9 @@ class MainActivity : Activity() {
     private val connectionExecutor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private val reconnectPolicy = ReconnectPolicy()
+    private val lanClientIdentity: LanClientIdentity by lazy {
+        AndroidKeyStoreLanClientIdentity.loadOrCreate()
+    }
 
     private lateinit var captureView: StylusCaptureView
     private lateinit var telemetryText: TextView
@@ -93,12 +99,12 @@ class MainActivity : Activity() {
     private var twoFingerGesture = 1
     private var unbufferedDispatchEnabled = true
     private var selectedDiscoveryFingerprint: String? = null
+    private var selectedDiscoveryHost: String? = null
     @Volatile private var surfaceWidthPx = 0
     @Volatile private var surfaceHeightPx = 0
 
     private var activeTarget = ActiveTransportTarget.NONE
     private var lastLanHost = ""
-    private var lastLanCode = ""
     private var manualDisconnectRequested = false
     private var isActivityResumed = false
     private var reconnectStatusHint: String? = null
@@ -336,7 +342,7 @@ class MainActivity : Activity() {
                     setSingleLine(true)
                 }
                 lanCodeInput = EditText(context).apply {
-                    hint = "Código XXXX-XXXX"
+                    hint = "PIN XXXX-XXXX"
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
                     setSingleLine(true)
                 }
@@ -589,18 +595,21 @@ class MainActivity : Activity() {
         } else {
             lanHostInput.text.toString().trim()
         }
-        val code = if (isAutomaticRetry) lastLanCode else lanCodeInput.text.toString().trim()
+        // Single-use pairing PINs are never cached or reused across automatic retries.
+        val pin = if (isAutomaticRetry) "" else lanCodeInput.text.toString().trim()
         val preferences = getPreferences(MODE_PRIVATE)
         val savedFingerprint = preferences.getString(LAN_FINGERPRINT_PREFERENCE, null)
         val savedHost = preferences.getString(LAN_HOST_PREFERENCE, null)
         val trustedFingerprint = savedFingerprint?.takeIf {
-            code.isEmpty() && (selectedDiscoveryFingerprint == it || host == savedHost)
+            pin.isEmpty() && (selectedDiscoveryFingerprint == it || host == savedHost)
+        }
+        val expectedDiscoveryFingerprint = selectedDiscoveryFingerprint?.takeIf {
+            pin.isNotEmpty() && host == selectedDiscoveryHost
         }
         if (!isAutomaticRetry) {
             manualDisconnectRequested = false
             reconnectPolicy.reset()
             lastLanHost = host
-            lastLanCode = code
         }
         activeTarget = ActiveTransportTarget.LAN
         connectButton.isEnabled = false
@@ -613,8 +622,11 @@ class MainActivity : Activity() {
                 transport.disconnect()
                 val lanTransport = LanTransport(
                     host = host,
-                    comparisonCode = code.takeIf { it.isNotEmpty() },
+                    pairingPin = pin.takeIf { it.isNotEmpty() },
                     trustedFingerprint = trustedFingerprint,
+                    expectedHostFingerprint = expectedDiscoveryFingerprint,
+                    clientIdentity = lanClientIdentity,
+                    clientName = Build.MODEL ?: "Android Tablet",
                 )
                 lanTransport.eventListener = transportEventListener
                 transport = lanTransport
@@ -624,7 +636,6 @@ class MainActivity : Activity() {
                     .putString(LAN_FINGERPRINT_PREFERENCE, lanTransport.certificateFingerprintHex)
                     .apply()
                 lastLanHost = host
-                lastLanCode = ""
                 monitorCount = transport.monitorCount
                 selectedMonitorIndex = getPreferences(MODE_PRIVATE)
                     .getInt(MONITOR_PREFERENCE, transport.selectedMonitorIndex)
@@ -719,17 +730,18 @@ class MainActivity : Activity() {
 
     private fun selectDiscoveredHost(host: DiscoveredDeskInkHost) {
         selectedDiscoveryFingerprint = host.certificateFingerprintHex
+        selectedDiscoveryHost = host.address
         lanHostInput.setText(host.address)
         lanCodeInput.text.clear()
         val trusted = getPreferences(MODE_PRIVATE)
             .getString(LAN_FINGERPRINT_PREFERENCE, null) == host.certificateFingerprintHex
-        lanCodeInput.hint = if (trusted) "PC confiável — código não necessário" else {
-            "Confira e digite ${host.comparisonCode}"
+        lanCodeInput.hint = if (trusted) "PC pareado — PIN opcional" else {
+            "PIN gerado no PC (XXXX-XXXX)"
         }
         transportText.text = if (trusted) {
-            "PC confiável: ${host.hostName} (${host.address}) • toque em Conectar LAN"
+            "PC pareado: ${host.hostName} (${host.address}) • toque em Conectar LAN"
         } else {
-            "Encontrado: ${host.hostName} (${host.address}) • confira o código no PC"
+            "Encontrado: ${host.hostName} (ID ${host.comparisonCode}) • gere o PIN no PC"
         }
         getPreferences(MODE_PRIVATE).edit().putString(LAN_HOST_PREFERENCE, host.address).apply()
     }

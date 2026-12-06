@@ -166,6 +166,54 @@ class ControlProtocolV1Test {
         }
     }
 
+    @Test
+    fun lanMutualAuthFramesRoundTripAndRejectMalformedPayloads() {
+        val certFp = ByteArray(32) { (0x10 + it).toByte() }
+        val serverNonce = ByteArray(32) { (0x40 + it).toByte() }
+        val challengeFrame = ControlProtocolV1.encodeLanPairChallenge(certFp, serverNonce, pairingWindowOpen = true)
+        val challenge = ControlProtocolV1.decodeLanPairChallenge(challengeFrame)
+        assertArrayEquals(certFp, challenge.certificateFingerprint)
+        assertArrayEquals(serverNonce, challenge.serverNonce)
+        assertEquals(true, challenge.pairingWindowOpen)
+
+        // All-zero server nonce must be rejected.
+        assertThrows(ProtocolException::class.java) {
+            ControlProtocolV1.encodeLanPairChallenge(certFp, ByteArray(32))
+        }
+
+        val pubKey = ByteArray(91) { (0x30 + (it % 100)).toByte() }
+        val sig = ByteArray(71) { (0x20 + it).toByte() }
+        val pinProof = ByteArray(32) { (0x80 + it).toByte() }
+        val confirm = LanPairConfirm(
+            certificateFingerprint = certFp,
+            authMode = ControlProtocolV1.LAN_AUTH_MODE_PAIR_WITH_PIN,
+            pinProof = pinProof,
+            clientPublicKeySpki = pubKey,
+            signatureDer = sig,
+            clientName = "SM-X400",
+        )
+        val decoded = ControlProtocolV1.decodeLanPairConfirm(ControlProtocolV1.encodeLanPairConfirm(confirm))
+        assertArrayEquals(certFp, decoded.certificateFingerprint)
+        assertEquals(ControlProtocolV1.LAN_AUTH_MODE_PAIR_WITH_PIN, decoded.authMode)
+        assertArrayEquals(pinProof, decoded.pinProof)
+        assertArrayEquals(pubKey, decoded.clientPublicKeySpki)
+        assertArrayEquals(sig, decoded.signatureDer)
+        assertEquals("SM-X400", decoded.clientName)
+
+        // Reconnect mode with non-zero pinProof must be rejected.
+        assertThrows(ProtocolException::class.java) {
+            ControlProtocolV1.encodeLanPairConfirm(
+                confirm.copy(authMode = ControlProtocolV1.LAN_AUTH_MODE_RECONNECT),
+            )
+        }
+
+        // Reject frame round-trip
+        val reject = ControlProtocolV1.decodeLanPairReject(
+            ControlProtocolV1.encodeLanPairReject(ControlProtocolV1.LAN_REJECT_RATE_LIMITED),
+        )
+        assertEquals(ControlProtocolV1.LAN_REJECT_RATE_LIMITED, reject.reasonCode)
+    }
+
     private fun controlFrame(type: Int, sessionId: Long, payload: ByteArray): ByteArray {
         val size = ProtocolV1Codec.HEADER_BYTES + payload.size
         return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN).apply {

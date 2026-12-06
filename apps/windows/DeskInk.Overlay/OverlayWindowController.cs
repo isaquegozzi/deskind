@@ -18,10 +18,11 @@ public sealed class OverlayWindowController : IDisposable
     private string? _lastError;
     private bool _visible = true;
 
+    private int _monitorIndex;
+
     public OverlayWindowController(int monitorIndex, CoordinateMappingSettings? initialMapping = null)
     {
-        MonitorIndex = monitorIndex;
-        MonitorCount = Screen.AllScreens.Length;
+        _monitorIndex = monitorIndex;
         _uiThread = new Thread(() =>
         {
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -40,8 +41,8 @@ public sealed class OverlayWindowController : IDisposable
             throw new TimeoutException("Overlay window did not initialize");
     }
 
-    public int MonitorIndex { get; private set; }
-    public int MonitorCount { get; }
+    public int MonitorIndex => Volatile.Read(ref _monitorIndex);
+    public int MonitorCount => Screen.AllScreens.Length;
     public string MetricsText =>
         $"actions={Interlocked.Read(ref _actions)} renders={Interlocked.Read(ref _renders)} " +
         $"strokes={Volatile.Read(ref _strokeCount)} visible={_visible} " +
@@ -63,7 +64,7 @@ public sealed class OverlayWindowController : IDisposable
         var count = Screen.AllScreens.Length;
         if (monitorIndex < 0 || monitorIndex >= count)
             throw new ArgumentOutOfRangeException(nameof(monitorIndex));
-        MonitorIndex = monitorIndex;
+        Volatile.Write(ref _monitorIndex, monitorIndex);
         Post(window => window.SetMonitor(monitorIndex));
     }
     public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface) =>

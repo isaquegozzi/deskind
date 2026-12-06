@@ -6,12 +6,33 @@ import com.deskink.android.input.DisplayMappingState
 import com.deskink.android.input.MonitorRegion
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 
 data class HelloAck(
     val sessionId: Long,
     val inputBindToken: ByteArray,
     val monitorCount: Int,
     val selectedMonitorIndex: Int,
+)
+
+data class LanPairChallenge(
+    val certificateFingerprint: ByteArray,
+    val serverNonce: ByteArray,
+    val pairingWindowOpen: Boolean,
+)
+
+data class LanPairConfirm(
+    val certificateFingerprint: ByteArray,
+    val authMode: Int,
+    val pinProof: ByteArray,
+    val clientPublicKeySpki: ByteArray,
+    val signatureDer: ByteArray,
+    val clientName: String,
+)
+
+data class LanPairReject(
+    val reasonCode: Int,
 )
 
 data class LanPairAck(
@@ -50,6 +71,24 @@ object ControlProtocolV1 {
     const val LAN_PAIR_CHALLENGE_TYPE = 0x30
     const val LAN_PAIR_CONFIRM_TYPE = 0x31
     const val LAN_PAIR_ACK_TYPE = 0x32
+    const val LAN_PAIR_REJECT_TYPE = 0x33
+    const val LAN_AUTH_MODE_RECONNECT = 0x00
+    const val LAN_AUTH_MODE_PAIR_WITH_PIN = 0x01
+    const val LAN_CHALLENGE_FLAG_PAIRING_OPEN = 0x01
+    const val LAN_REJECT_PAIRING_REQUIRED = 1
+    const val LAN_REJECT_INVALID_OR_EXPIRED_PIN = 2
+    const val LAN_REJECT_RATE_LIMITED = 3
+    const val LAN_REJECT_INVALID_SIGNATURE = 4
+    const val LAN_REJECT_HOST_BUSY = 5
+    const val LAN_SERVER_NONCE_BYTES = 32
+    const val LAN_PIN_PROOF_BYTES = 32
+    const val LAN_CHALLENGE_PAYLOAD_BYTES = 32 + LAN_SERVER_NONCE_BYTES + 1
+    const val LAN_CONFIRM_FIXED_PAYLOAD_BYTES = 32 + 2 + LAN_PIN_PROOF_BYTES + 6
+    const val LAN_MIN_CLIENT_PUBLIC_KEY_BYTES = 64
+    const val LAN_MAX_CLIENT_PUBLIC_KEY_BYTES = 256
+    const val LAN_MIN_SIGNATURE_BYTES = 64
+    const val LAN_MAX_SIGNATURE_BYTES = 128
+    const val LAN_MAX_CLIENT_NAME_BYTES = 64
     const val BIND_TOKEN_BYTES = 16
     const val MAXIMUM_SURFACE_DIMENSION = 32_768
 
@@ -231,19 +270,179 @@ object ControlProtocolV1 {
         return frame[6].toInt() and 0xff
     }
 
-    fun decodeLanPairChallenge(frame: ByteArray): ByteArray {
-        val payload = validate(frame, LAN_PAIR_CHALLENGE_TYPE, 32)
-        if (ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(12) != 0L) {
-            throw ProtocolException("LAN_PAIR_CHALLENGE session must be zero")
-        }
-        return payload
-    }
-
-    fun encodeLanPairConfirm(certificateFingerprint: ByteArray): ByteArray {
+    fun encodeLanPairChallenge(
+        certificateFingerprint: ByteArray,
+        serverNonce: ByteArray,
+        pairingWindowOpen: Boolean = false,
+    ): ByteArray {
         if (certificateFingerprint.size != 32) {
             throw ProtocolException("LAN certificate fingerprint must be SHA-256")
         }
-        return encode(LAN_PAIR_CONFIRM_TYPE, 0, 32) { put(certificateFingerprint) }
+        if (serverNonce.size != LAN_SERVER_NONCE_BYTES || isAllZero(serverNonce)) {
+            throw ProtocolException("LAN server nonce must be 32 non-zero bytes")
+        }
+        return encode(LAN_PAIR_CHALLENGE_TYPE, 0, LAN_CHALLENGE_PAYLOAD_BYTES) {
+            put(certificateFingerprint)
+            put(serverNonce)
+            put(if (pairingWindowOpen) LAN_CHALLENGE_FLAG_PAIRING_OPEN.toByte() else 0.toByte())
+        }
+    }
+
+    fun decodeLanPairChallenge(frame: ByteArray): LanPairChallenge {
+        val payload = validate(frame, LAN_PAIR_CHALLENGE_TYPE, LAN_CHALLENGE_PAYLOAD_BYTES)
+        if (ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(12) != 0L) {
+            throw ProtocolException("LAN_PAIR_CHALLENGE session must be zero")
+        }
+        val serverNonce = payload.copyOfRange(32, 64)
+        if (isAllZero(serverNonce)) {
+            throw ProtocolException("LAN server nonce is all zero")
+        }
+        val flags = payload[64].toInt() and 0xff
+        if ((flags and LAN_CHALLENGE_FLAG_PAIRING_OPEN.inv()) != 0) {
+            throw ProtocolException("Unknown LAN challenge flags")
+        }
+        return LanPairChallenge(
+            certificateFingerprint = payload.copyOfRange(0, 32),
+            serverNonce = serverNonce,
+            pairingWindowOpen = (flags and LAN_CHALLENGE_FLAG_PAIRING_OPEN) != 0,
+        )
+    }
+
+    fun encodeLanPairConfirm(confirm: LanPairConfirm): ByteArray {
+        if (confirm.certificateFingerprint.size != 32) {
+            throw ProtocolException("LAN certificate fingerprint must be SHA-256")
+        }
+        if (confirm.authMode != LAN_AUTH_MODE_RECONNECT && confirm.authMode != LAN_AUTH_MODE_PAIR_WITH_PIN) {
+            throw ProtocolException("Unknown LAN authentication mode")
+        }
+        if (confirm.pinProof.size != LAN_PIN_PROOF_BYTES) {
+            throw ProtocolException("LAN PIN proof must be 32 bytes")
+        }
+        if (confirm.authMode == LAN_AUTH_MODE_RECONNECT && !isAllZero(confirm.pinProof)) {
+            throw ProtocolException("LAN reconnect PIN proof must be zero")
+        }
+        if (confirm.clientPublicKeySpki.size !in LAN_MIN_CLIENT_PUBLIC_KEY_BYTES..LAN_MAX_CLIENT_PUBLIC_KEY_BYTES) {
+            throw ProtocolException("LAN client public key length is outside limits")
+        }
+        if (confirm.signatureDer.size !in LAN_MIN_SIGNATURE_BYTES..LAN_MAX_SIGNATURE_BYTES) {
+            throw ProtocolException("LAN client signature length is outside limits")
+        }
+        val clientNameBytes = confirm.clientName.toByteArray(Charsets.UTF_8)
+        if (clientNameBytes.size > LAN_MAX_CLIENT_NAME_BYTES) {
+            throw ProtocolException("LAN client name exceeds 64 UTF-8 bytes")
+        }
+        val payloadBytes = LAN_CONFIRM_FIXED_PAYLOAD_BYTES +
+            confirm.clientPublicKeySpki.size +
+            confirm.signatureDer.size +
+            clientNameBytes.size
+        return encode(LAN_PAIR_CONFIRM_TYPE, 0, payloadBytes) {
+            put(confirm.certificateFingerprint)
+            put(confirm.authMode.toByte())
+            put(0.toByte())
+            put(confirm.pinProof)
+            putShort(confirm.clientPublicKeySpki.size.toShort())
+            putShort(confirm.signatureDer.size.toShort())
+            putShort(clientNameBytes.size.toShort())
+            put(confirm.clientPublicKeySpki)
+            put(confirm.signatureDer)
+            put(clientNameBytes)
+        }
+    }
+
+    fun decodeLanPairConfirm(frame: ByteArray): LanPairConfirm {
+        val payload = validateVariablePayload(frame, LAN_PAIR_CONFIRM_TYPE, LAN_CONFIRM_FIXED_PAYLOAD_BYTES)
+        if (ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(12) != 0L) {
+            throw ProtocolException("LAN_PAIR_CONFIRM session must be zero")
+        }
+        val authMode = payload[32].toInt() and 0xff
+        if (authMode != LAN_AUTH_MODE_RECONNECT && authMode != LAN_AUTH_MODE_PAIR_WITH_PIN) {
+            throw ProtocolException("Unknown LAN authentication mode: $authMode")
+        }
+        if (payload[33].toInt() != 0) {
+            throw ProtocolException("Reserved byte in LAN_PAIR_CONFIRM is non-zero")
+        }
+        val pinProof = payload.copyOfRange(34, 66)
+        if (authMode == LAN_AUTH_MODE_RECONNECT && !isAllZero(pinProof)) {
+            throw ProtocolException("LAN reconnect PIN proof must be zero")
+        }
+        val lengths = ByteBuffer.wrap(payload, 66, 6).order(ByteOrder.LITTLE_ENDIAN)
+        val publicKeyLength = lengths.short.toInt() and 0xffff
+        val signatureLength = lengths.short.toInt() and 0xffff
+        val clientNameLength = lengths.short.toInt() and 0xffff
+        if (publicKeyLength !in LAN_MIN_CLIENT_PUBLIC_KEY_BYTES..LAN_MAX_CLIENT_PUBLIC_KEY_BYTES) {
+            throw ProtocolException("LAN client public key length is outside limits")
+        }
+        if (signatureLength !in LAN_MIN_SIGNATURE_BYTES..LAN_MAX_SIGNATURE_BYTES) {
+            throw ProtocolException("LAN client signature length is outside limits")
+        }
+        if (clientNameLength > LAN_MAX_CLIENT_NAME_BYTES) {
+            throw ProtocolException("LAN client name length is outside limits")
+        }
+        val expectedPayloadBytes = LAN_CONFIRM_FIXED_PAYLOAD_BYTES + publicKeyLength + signatureLength + clientNameLength
+        if (payload.size != expectedPayloadBytes) {
+            throw ProtocolException("LAN_PAIR_CONFIRM payload length mismatch")
+        }
+        var offset = LAN_CONFIRM_FIXED_PAYLOAD_BYTES
+        val publicKeySpki = payload.copyOfRange(offset, offset + publicKeyLength)
+        offset += publicKeyLength
+        val signatureDer = payload.copyOfRange(offset, offset + signatureLength)
+        offset += signatureLength
+        val clientName = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(payload, offset, clientNameLength))
+                .toString()
+        } catch (exception: CharacterCodingException) {
+            throw ProtocolException("LAN client name is not valid UTF-8: ${exception.message}")
+        }
+        return LanPairConfirm(
+            certificateFingerprint = payload.copyOfRange(0, 32),
+            authMode = authMode,
+            pinProof = pinProof,
+            clientPublicKeySpki = publicKeySpki,
+            signatureDer = signatureDer,
+            clientName = clientName,
+        )
+    }
+
+    fun encodeLanPairReject(reasonCode: Int): ByteArray {
+        if (reasonCode !in LAN_REJECT_PAIRING_REQUIRED..LAN_REJECT_HOST_BUSY) {
+            throw ProtocolException("Unknown LAN pair reject reason: $reasonCode")
+        }
+        return encode(LAN_PAIR_REJECT_TYPE, 0, 2) {
+            put(reasonCode.toByte())
+            put(0.toByte())
+        }
+    }
+
+    fun decodeLanPairReject(frame: ByteArray): LanPairReject {
+        val payload = validate(frame, LAN_PAIR_REJECT_TYPE, 2)
+        if (ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(12) != 0L) {
+            throw ProtocolException("LAN_PAIR_REJECT session must be zero")
+        }
+        val reasonCode = payload[0].toInt() and 0xff
+        if (reasonCode !in LAN_REJECT_PAIRING_REQUIRED..LAN_REJECT_HOST_BUSY) {
+            throw ProtocolException("Unknown LAN pair reject reason: $reasonCode")
+        }
+        if (payload[1].toInt() != 0) {
+            throw ProtocolException("Reserved byte in LAN_PAIR_REJECT is non-zero")
+        }
+        return LanPairReject(reasonCode)
+    }
+
+    fun encodeLanPairAck(ack: LanPairAck): ByteArray {
+        if (ack.sessionId == 0L) throw ProtocolException("LAN_PAIR_ACK session is zero")
+        if (ack.sessionSecret.size != 32) throw ProtocolException("Invalid LAN session secret length")
+        if (ack.monitorCount !in 1..255 || ack.selectedMonitorIndex !in 0 until ack.monitorCount || ack.udpInputPort !in 1..65535) {
+            throw ProtocolException("Invalid LAN pair metadata")
+        }
+        return encode(LAN_PAIR_ACK_TYPE, ack.sessionId, 36) {
+            put(ack.sessionSecret)
+            put(ack.monitorCount.toByte())
+            put(ack.selectedMonitorIndex.toByte())
+            putShort(ack.udpInputPort.toShort())
+        }
     }
 
     fun decodeLanPairAck(frame: ByteArray): LanPairAck {
@@ -290,6 +489,18 @@ object ControlProtocolV1 {
     private fun validate(frame: ByteArray, messageType: Int, payloadBytes: Int): ByteArray {
         val expectedBytes = ProtocolV1Codec.HEADER_BYTES + payloadBytes
         if (frame.size != expectedBytes) throw ProtocolException("Control frame length mismatch")
+        return validateHeader(frame, messageType)
+    }
+
+    private fun validateVariablePayload(frame: ByteArray, messageType: Int, minimumPayloadBytes: Int): ByteArray {
+        val minimumBytes = ProtocolV1Codec.HEADER_BYTES + minimumPayloadBytes
+        if (frame.size < minimumBytes || frame.size > 65_535) {
+            throw ProtocolException("Control frame length mismatch")
+        }
+        return validateHeader(frame, messageType)
+    }
+
+    private fun validateHeader(frame: ByteArray, messageType: Int): ByteArray {
         val buffer = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
         if (buffer.int != MAGIC) throw ProtocolException("Bad protocol magic")
         val major = buffer.get().toInt() and 0xff
@@ -304,5 +515,13 @@ object ControlProtocolV1 {
             throw ProtocolException("Control header length mismatch")
         }
         return frame.copyOfRange(ProtocolV1Codec.HEADER_BYTES, frame.size)
+    }
+
+    private fun isAllZero(bytes: ByteArray): Boolean {
+        var accumulator = 0
+        for (value in bytes) {
+            accumulator = accumulator or (value.toInt() and 0xff)
+        }
+        return accumulator == 0
     }
 }

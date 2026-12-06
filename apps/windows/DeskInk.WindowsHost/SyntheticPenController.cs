@@ -7,9 +7,7 @@ namespace DeskInk.WindowsHost;
 
 public sealed class SyntheticPenController : IDisposable
 {
-    private DesktopCoordinateMapper _mapper;
-    private CoordinateMappingSettings _mappingSettings;
-    private SurfaceSize? _tabletSurface;
+    private readonly MonitorMappingState _mappingState;
     private readonly IntPtr _device;
     private readonly object _injectionGate = new();
     private readonly PointerTypeInfo[] _pointerBuffer = new PointerTypeInfo[1];
@@ -19,25 +17,17 @@ public sealed class SyntheticPenController : IDisposable
     private int _disposed;
     private bool _pointerInRange;
 
-    private SyntheticPenController(
-        DesktopCoordinateMapper mapper,
-        string monitorDescription,
-        IntPtr device,
-        CoordinateMappingSettings mappingSettings,
-        SurfaceSize? tabletSurface)
+    private SyntheticPenController(MonitorMappingSnapshot initialSnapshot, IntPtr device)
     {
-        _mapper = mapper;
-        MonitorDescription = monitorDescription;
+        _mappingState = new MonitorMappingState(initialSnapshot);
         _device = device;
-        _mappingSettings = mappingSettings;
-        _tabletSurface = tabletSurface;
     }
 
-    public string MonitorDescription { get; private set; }
-    public int MonitorIndex { get; private set; }
+    public string MonitorDescription => _mappingState.Current.MonitorDescription;
+    public int MonitorIndex => _mappingState.Current.MonitorIndex;
     public int MonitorCount => Screen.AllScreens.Length;
-    public DesktopRectangle ActiveMonitorRegion => Volatile.Read(ref _mapper).ActiveMonitorRegion;
-    public DesktopRectangle EffectiveDestination => Volatile.Read(ref _mapper).EffectiveDestination;
+    public DesktopRectangle ActiveMonitorRegion => _mappingState.Current.Mapper.ActiveMonitorRegion;
+    public DesktopRectangle EffectiveDestination => _mappingState.Current.Mapper.EffectiveDestination;
     public string MetricsText =>
         $"events={Interlocked.Read(ref _injected)} " +
         $"down={Interlocked.Read(ref _down)} up={Interlocked.Read(ref _up)}";
@@ -59,31 +49,24 @@ public sealed class SyntheticPenController : IDisposable
         var device = CreateSyntheticPointerDevice(PointerInputType.Pen, 1, PointerFeedbackMode.Default);
         if (device == IntPtr.Zero)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateSyntheticPointerDevice failed");
-        return new SyntheticPenController(mapper, description, device, settings, tabletSurface)
-        {
-            MonitorIndex = monitorIndex,
-        };
+        return new SyntheticPenController(
+            new MonitorMappingSnapshot(monitorIndex, description, settings, tabletSurface, mapper),
+            device);
     }
 
-    public void SetMonitor(int monitorIndex)
-    {
-        var (mapper, description) = CreateMonitorMapping(monitorIndex, _mappingSettings, _tabletSurface);
-        Volatile.Write(ref _mapper, mapper);
-        MonitorDescription = description;
-        MonitorIndex = monitorIndex;
-    }
+    public void SetMonitor(int monitorIndex) =>
+        _mappingState.SetMonitor(monitorIndex, CreateMonitorMapping);
 
-    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface)
-    {
-        var screens = Screen.AllScreens;
-        var targetIndex = screens.Length > 0 ? Math.Clamp(MonitorIndex, 0, screens.Length - 1) : 0;
-        var (mapper, description) = CreateMonitorMapping(targetIndex, settings, tabletSurface);
-        _mappingSettings = settings;
-        _tabletSurface = tabletSurface;
-        Volatile.Write(ref _mapper, mapper);
-        MonitorDescription = description;
-        MonitorIndex = targetIndex;
-    }
+    public void SetMapping(CoordinateMappingSettings settings, SurfaceSize? tabletSurface) =>
+        _mappingState.SetMapping(
+            settings,
+            tabletSurface,
+            currentIndex =>
+            {
+                var screens = Screen.AllScreens;
+                return screens.Length > 0 ? Math.Clamp(currentIndex, 0, screens.Length - 1) : 0;
+            },
+            CreateMonitorMapping);
 
     private static (DesktopCoordinateMapper Mapper, string Description) CreateMonitorMapping(
         int monitorIndex,
@@ -147,7 +130,7 @@ public sealed class SyntheticPenController : IDisposable
         SyntheticPointerFlags pointerFlags,
         out int errorCode)
     {
-        var point = Volatile.Read(ref _mapper).MapToVirtualPixel(action.XNormalized, action.YNormalized);
+        var point = _mappingState.Current.Mapper.MapToVirtualPixel(action.XNormalized, action.YNormalized);
         var input = new PointerTypeInfo
         {
             Type = PointerInputType.Pen,
